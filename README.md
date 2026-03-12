@@ -47,7 +47,8 @@ omniterm/
 ### 本地运行
 
 ```bash
-cd /Users/mabiao/Develop/Source/Learn/Agents/omniterm
+git clone https://github.com/biaoma-ty/omniterm.git
+cd omniterm
 pnpm install
 pnpm dev
 ```
