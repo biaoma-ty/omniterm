@@ -1,0 +1,14 @@
+[package]
+name = "omniterm-web"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/biaoma-ty/omniterm"
+
+[dependencies]
+dashboard-contracts = { path = "../../packages/dashboard-contracts" }
+gloo-net = "0.6"
+gloo-timers = "0.3"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["HtmlInputElement"] }
+yew = { version = "0.21", features = ["csr"] }

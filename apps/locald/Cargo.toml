@@ -1,0 +1,15 @@
+[package]
+name = "omniterm-locald"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/biaoma-ty/omniterm"
+
+[dependencies]
+axum = "0.8"
+dashboard-contracts = { path = "../../packages/dashboard-contracts" }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

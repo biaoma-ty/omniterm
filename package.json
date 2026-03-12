@@ -1,0 +1,29 @@
+{
+  "name": "omniterm",
+  "private": true,
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/biaoma-ty/omniterm.git"
+  },
+  "packageManager": "pnpm@10.12.4",
+  "scripts": {
+    "build": "pnpm --filter @omniterm/core build && cargo build --workspace --release && pnpm --filter @omniterm/cli build",
+    "build:api": "pnpm --filter @omniterm/api build",
+    "dev": "pnpm --filter @omniterm/core build && concurrently -n local,desktop -c cyan,magenta \"cargo run --manifest-path apps/locald/Cargo.toml\" \"cargo run --manifest-path apps/desktop/Cargo.toml\"",
+    "dev:desktop": "cargo run --manifest-path apps/desktop/Cargo.toml",
+    "dev:local": "cargo run --manifest-path apps/locald/Cargo.toml",
+    "dev:api": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/api dev",
+    "dev:cli": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/cli dev",
+    "start": "cargo run --manifest-path apps/locald/Cargo.toml",
+    "start:api": "pnpm --filter @omniterm/api start",
+    "start:desktop": "cargo run --manifest-path apps/desktop/Cargo.toml --release",
+    "start:cli": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/cli start",
+    "typecheck": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/core typecheck && pnpm --filter @omniterm/cli typecheck && cargo check --workspace",
+    "typecheck:api": "pnpm --filter @omniterm/api typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1"
+  }
+}

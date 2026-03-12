@@ -1,0 +1,3 @@
+[workspace]
+members = ["apps/desktop", "apps/locald", "packages/dashboard-contracts"]
+resolver = "2"
