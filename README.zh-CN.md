@@ -2,69 +2,104 @@
 
 英文版：[README.md](./README.md)
 
-OmniTerm 是一个本地优先的 AI 开发工作台原型，当前以 Rust 原生桌面应用和 Rust 本地运行时为核心。
+```text
+本地优先的 AI 开发工作台
+Rust 原生桌面前端 + Rust 本地运行时
+这是原型仓库，不是生产软件
+```
 
-## 它是什么
+## 这个仓库为什么存在
 
-OmniTerm 不是把 shell 命令套上一层浏览器聊天框，而是尝试用桌面原生的 AI 界面，把本地软件开发工作变成可见、可审查、可操作的执行过程。
+现在大多数“AI 编程工具”依然把完整闭环拆散了：
 
-当前项目重点验证：
+- 聊天界面负责意图
+- 终端负责执行
+- 编辑器负责修改
 
-- 用原生桌面 UI 承载任务编排
-- 用本地 daemon 承载工作流状态和动作
-- 在本地栈中使用共享 Rust 契约
+这个仓库的目标，是把这三段重新压回一个本地系统里。
 
-## 当前范围
+## 当前形态
 
-- 任务 DAG 视图，展示进度、依赖和节点状态
-- 代码、测试、调试、覆盖率、评审和 CI/CD 详情面板
-- 本地动作，包括生成测试、启动调试、应用修复、重新运行检查
-- 提供 dashboard 状态和动作流转的本地 HTTP daemon
+当前真正可用的本地链路是：
 
-## 架构一览
+- `apps/desktop`
+  基于 `egui` + `eframe` 的 Rust 原生桌面 UI
+- `apps/locald`
+  基于 `axum` + `tokio` 的 Rust 本地 daemon
+- `packages/dashboard-contracts`
+  desktop 和 daemon 之间共享的 Rust 状态模型
+
+仓库里还保留了几条旧的参考实现：
+
+- `apps/api`
+  旧的 Node/Fastify 后端
+- `apps/web`
+  旧的 Rust Web 原型
+- `apps/cli`
+  最小 CLI 原型
+
+## 运行时接口
+
+`apps/locald` 当前只暴露一个很小的本地 API：
+
+```text
+GET  /health
+GET  /api/dashboard
+POST /api/dashboard/actions/{action}
+```
+
+当前支持的动作：
+
+```text
+generate-tests
+start-debug
+stop-debug
+run-all-tests
+apply-fix
+reset
+```
+
+## 架构
 
 ```mermaid
 flowchart LR
-    User["用户"] --> Desktop["apps/desktop<br/>原生桌面前端"]
-    Desktop --> Locald["apps/locald<br/>本地 daemon"]
-    Locald --> Contracts["packages/dashboard-contracts<br/>共享 Rust 模型"]
-    Desktop --> Contracts
-    Desktop -. 参考 .-> Web["apps/web<br/>旧的 Web 原型"]
-    Desktop -. 参考 .-> CLI["apps/cli<br/>最小 CLI 原型"]
-    Locald -. 参考 .-> API["apps/api<br/>旧的 Node API"]
+    User["用户"] --> Desktop["apps/desktop"]
+    Desktop --> Locald["apps/locald"]
+    Desktop --> Contracts["packages/dashboard-contracts"]
+    Locald --> Contracts
+    Desktop -. 参考 .-> Web["apps/web"]
+    Desktop -. 参考 .-> CLI["apps/cli"]
+    Locald -. 参考 .-> API["apps/api"]
 ```
-
-## 技术栈
-
-- 桌面界面：Rust, `egui`, `eframe`
-- 本地运行时：Rust, `axum`, `tokio`
-- 共享契约：Rust, `serde`
-- 工作区工具链：`pnpm`, Cargo workspace
-- 参考实现：TypeScript CLI、Node API、Rust Web 原型
 
 ## 仓库结构
 
 ```text
 omniterm/
-├── apps/api                     # Node/Fastify 参考实现
-├── apps/cli                     # 最小 CLI 原型
-├── apps/desktop                 # Rust 原生桌面前端
-├── apps/locald                  # Rust 本地 daemon
-├── apps/web                     # 旧的 Rust Web 原型
-├── packages/core                # TS 产品与领域包
-├── packages/dashboard-contracts # 共享 Rust 契约
-└── docs                         # 产品、架构和路线图
+├── apps/
+│   ├── api/                   # 旧的 Node API
+│   ├── cli/                   # 最小 CLI 原型
+│   ├── desktop/               # 原生桌面前端
+│   ├── locald/                # 本地运行时 daemon
+│   └── web/                   # 旧的 Rust Web 前端
+├── packages/
+│   ├── core/                  # TS 产品与领域包
+│   └── dashboard-contracts/   # 共享 Rust 契约 crate
+└── docs/
+    ├── product(.zh-CN).md
+    ├── architecture(.zh-CN).md
+    └── roadmap(.zh-CN).md
 ```
 
-## 快速开始
+## 启动
 
-### 环境要求
+环境要求：
 
 - Node.js 20+
 - pnpm 10+
 - Rust stable
 
-### 本地开发
+拉取并启动：
 
 ```bash
 git clone https://github.com/biaoma-ty/omniterm.git
@@ -75,53 +110,62 @@ pnpm dev
 
 这会启动：
 
-- `apps/locald`，默认监听 `http://127.0.0.1:8787`
-- `apps/desktop`，作为原生桌面应用运行
+- 监听在 `http://127.0.0.1:8787` 的 `apps/locald`
+- 作为原生桌面应用运行的 `apps/desktop`
 
-## 常用命令
+常用命令：
 
 ```bash
-pnpm dev            # 启动 locald + desktop
+pnpm dev            # locald + desktop
 pnpm dev:desktop    # 只启动桌面端
 pnpm dev:local      # 只启动本地 daemon
-pnpm dev:cli        # 启动 CLI 原型
-pnpm dev:api        # 启动 Node API 参考实现
-pnpm build          # 构建 core + Rust workspace + cli
-pnpm typecheck      # TS 类型检查 + cargo check --workspace
+pnpm dev:cli        # CLI 原型
+pnpm dev:api        # Node API 参考实现
+pnpm build          # core + Rust workspace + cli
+pnpm typecheck      # TS + cargo check --workspace
 pnpm start          # 启动本地 daemon
 pnpm start:desktop  # 以 release 模式启动桌面端
 ```
 
-## 当前状态
+## 现在什么是真的，什么还是假的
 
-当前仓库仍处于原型阶段，不是生产可用发行版。
-
-已经落地的部分：
+已经是真的：
 
 - Rust 原生桌面应用
 - Rust 本地 daemon
 - 共享 Rust 契约层
-- 可继续扩展的工作区结构
+- 本地状态流转闭环
 
-仍缺失的部分：
+还没做完 / 仍是假的：
 
-- 持久化状态存储
-- 真正的 shell / PTY 执行链路
-- 仓库索引与长期记忆
-- 多工作区和团队工作流
+- 持久化存储
+- 真正的 shell / PTY 执行
+- 仓库索引
+- 长期记忆
+- 多工作区支持
+- 团队工作流
 
-## 设计文档
+## 当前明确不是的东西
 
-- [产品设计](./docs/product.zh-CN.md)
-- [技术架构](./docs/architecture.zh-CN.md)
-- [路线图](./docs/roadmap.zh-CN.md)
+- 不是云 IDE
+- 不是浏览器优先应用
+- 不是通用聊天外壳
+- 还不是生产可用的 agent runtime
 
-英文文档：
+## 文档
+
+英文：
 
 - [Product](./docs/product.md)
 - [Architecture](./docs/architecture.md)
 - [Roadmap](./docs/roadmap.md)
 
+中文：
+
+- [产品设计](./docs/product.zh-CN.md)
+- [技术架构](./docs/architecture.zh-CN.md)
+- [路线图](./docs/roadmap.zh-CN.md)
+
 ## 许可证
 
-本项目采用 [Apache License 2.0](./LICENSE)。
+Apache-2.0，见 [LICENSE](./LICENSE)。

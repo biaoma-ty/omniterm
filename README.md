@@ -2,69 +2,104 @@
 
 Chinese version: [README.zh-CN.md](./README.zh-CN.md)
 
-OmniTerm is a local-first AI development workbench prototype built around a Rust desktop application and a Rust local runtime.
+```text
+local-first ai dev workbench
+rust desktop frontend + rust local runtime
+prototype repo, not production software
+```
 
-## What It Is
+## Why This Repo Exists
 
-OmniTerm is not a browser chat wrapper around shell commands. It is an attempt to make local software work visible, reviewable, and operable through a desktop-native AI surface.
+Most "AI coding tools" still split the loop across three disconnected surfaces:
 
-Today the project focuses on:
+- chat for intent
+- terminal for execution
+- editor for mutation
 
-- A native desktop UI for task orchestration
-- A local daemon for workflow state and actions
-- Shared Rust contracts across the local stack
+This repo is an experiment in collapsing that loop into one local system.
 
-## Current Scope
+## Current Shape
 
-- Task DAG view with progress, dependencies, and per-node status
-- Detail panels for code, tests, debug, coverage, review, and CI/CD
-- Local actions such as generating tests, starting debug, applying fixes, and re-running checks
-- A local HTTP daemon that serves dashboard state and action transitions
+The repository currently has one real local path:
 
-## Architecture At A Glance
+- `apps/desktop`
+  Rust native desktop UI built with `egui` + `eframe`
+- `apps/locald`
+  Rust local daemon built with `axum` + `tokio`
+- `packages/dashboard-contracts`
+  shared Rust models for desktop <-> daemon state
+
+The repository also keeps older reference surfaces:
+
+- `apps/api`
+  legacy Node/Fastify backend
+- `apps/web`
+  legacy Rust web prototype
+- `apps/cli`
+  minimal CLI prototype
+
+## Runtime Contract
+
+`apps/locald` currently exposes a very small local API:
+
+```text
+GET  /health
+GET  /api/dashboard
+POST /api/dashboard/actions/{action}
+```
+
+Current actions:
+
+```text
+generate-tests
+start-debug
+stop-debug
+run-all-tests
+apply-fix
+reset
+```
+
+## Architecture
 
 ```mermaid
 flowchart LR
-    User["User"] --> Desktop["apps/desktop<br/>Rust + egui/eframe"]
-    Desktop --> Locald["apps/locald<br/>Rust + axum"]
-    Locald --> Contracts["packages/dashboard-contracts<br/>shared Rust models"]
-    Desktop --> Contracts
-    Desktop -. reference .-> Web["apps/web<br/>legacy web prototype"]
-    Desktop -. reference .-> CLI["apps/cli<br/>minimal CLI prototype"]
-    Locald -. reference .-> API["apps/api<br/>legacy Node API"]
+    User["user"] --> Desktop["apps/desktop"]
+    Desktop --> Locald["apps/locald"]
+    Desktop --> Contracts["packages/dashboard-contracts"]
+    Locald --> Contracts
+    Desktop -. reference .-> Web["apps/web"]
+    Desktop -. reference .-> CLI["apps/cli"]
+    Locald -. reference .-> API["apps/api"]
 ```
 
-## Tech Stack
-
-- Desktop UI: Rust, `egui`, `eframe`
-- Local runtime: Rust, `axum`, `tokio`
-- Shared contracts: Rust, `serde`
-- Workspace tooling: `pnpm`, Cargo workspace
-- Legacy references: TypeScript CLI, Node API, Rust Web prototype
-
-## Repository Layout
+## Repo Map
 
 ```text
 omniterm/
-├── apps/api                     # Node/Fastify reference implementation
-├── apps/cli                     # Minimal CLI prototype
-├── apps/desktop                 # Rust native desktop frontend
-├── apps/locald                  # Rust local daemon
-├── apps/web                     # Legacy Rust web prototype
-├── packages/core                # TS product/domain package
-├── packages/dashboard-contracts # Shared Rust contracts
-└── docs                         # Product, architecture, and roadmap
+├── apps/
+│   ├── api/                   # legacy Node API
+│   ├── cli/                   # minimal CLI prototype
+│   ├── desktop/               # native desktop frontend
+│   ├── locald/                # local runtime daemon
+│   └── web/                   # legacy Rust web frontend
+├── packages/
+│   ├── core/                  # TS product/domain package
+│   └── dashboard-contracts/   # shared Rust contract crate
+└── docs/
+    ├── product(.zh-CN).md
+    ├── architecture(.zh-CN).md
+    └── roadmap(.zh-CN).md
 ```
 
-## Quick Start
+## Boot
 
-### Requirements
+Requirements:
 
 - Node.js 20+
 - pnpm 10+
 - Rust stable
 
-### Local Development
+Clone and run:
 
 ```bash
 git clone https://github.com/biaoma-ty/omniterm.git
@@ -73,55 +108,64 @@ pnpm install
 pnpm dev
 ```
 
-This starts:
+That starts:
 
 - `apps/locald` on `http://127.0.0.1:8787`
-- `apps/desktop` as the native desktop application
+- `apps/desktop` as the native desktop app
 
-## Common Commands
+Useful commands:
 
 ```bash
-pnpm dev            # Start locald + desktop
-pnpm dev:desktop    # Start desktop only
-pnpm dev:local      # Start local daemon only
-pnpm dev:cli        # Start the CLI prototype
-pnpm dev:api        # Start the Node API reference
-pnpm build          # Build core + Rust workspace + cli
-pnpm typecheck      # TS typecheck + cargo check --workspace
-pnpm start          # Start the local daemon
-pnpm start:desktop  # Start the desktop app in release mode
+pnpm dev            # locald + desktop
+pnpm dev:desktop    # desktop only
+pnpm dev:local      # local daemon only
+pnpm dev:cli        # CLI prototype
+pnpm dev:api        # Node API reference
+pnpm build          # core + Rust workspace + cli
+pnpm typecheck      # TS + cargo check --workspace
+pnpm start          # local daemon
+pnpm start:desktop  # desktop app (release)
 ```
 
-## Current Status
+## What Is Real vs Fake
 
-This repository is still a prototype, not a production release.
+Real:
 
-What is real now:
+- native Rust desktop app
+- local Rust daemon
+- shared Rust contract layer
+- end-to-end local state transitions
 
-- Rust desktop app
-- Rust local daemon
-- Shared Rust contract layer
-- A workspace structure ready for future runtime modules
+Still fake / incomplete:
 
-What is still missing:
+- persistent storage
+- real shell / PTY execution
+- repository indexing
+- durable memory
+- multi-workspace support
+- team workflows
 
-- Persistent state storage
-- Real shell / PTY execution
-- Repository indexing and durable memory
-- Multi-workspace and team workflows
+## Non-Goals Right Now
 
-## Design Docs
+- not a cloud IDE
+- not a browser-first app
+- not a generic chatbot wrapper
+- not a production-ready agent runtime yet
+
+## Docs
+
+English:
 
 - [Product](./docs/product.md)
 - [Architecture](./docs/architecture.md)
 - [Roadmap](./docs/roadmap.md)
 
-Chinese documents:
+Chinese:
 
-- [Product (Chinese)](./docs/product.zh-CN.md)
-- [Architecture (Chinese)](./docs/architecture.zh-CN.md)
-- [Roadmap (Chinese)](./docs/roadmap.zh-CN.md)
+- [Product](./docs/product.zh-CN.md)
+- [Architecture](./docs/architecture.zh-CN.md)
+- [Roadmap](./docs/roadmap.zh-CN.md)
 
 ## License
 
-Licensed under the [Apache License 2.0](./LICENSE).
+Apache-2.0. See [LICENSE](./LICENSE).
