@@ -1,50 +1,62 @@
 # OmniTerm
 
-OmniTerm 是一个本地优先的 AI 开发工作台原型。它把“任务理解、执行编排、测试调试、覆盖率反馈、代码评审视图”整合到一个桌面端界面里，而不是把 AI 仅仅做成终端外的一层聊天框。
+OmniTerm is a local-first AI development workbench prototype built around a Rust desktop app and a local runtime daemon.
 
-当前仓库重点提供两部分：
+OmniTerm 是一个本地优先的 AI 开发工作台原型，当前核心由 Rust 原生桌面端和本地运行时 daemon 组成。
 
-- Rust 原生桌面端：`egui/eframe` 渲染本地控制台
-- Rust 本地运行时：`axum` 提供 dashboard 状态与动作接口
+## Overview / 项目概览
 
-## 当前能力
+- Local-first desktop UX for AI-assisted development work.
+  本地优先的桌面交互体验，用于承载 AI 辅助开发流程。
+- A Rust native desktop client built with `egui` and `eframe`.
+  使用 `egui` 和 `eframe` 构建的 Rust 原生桌面客户端。
+- A Rust local daemon built with `axum` to serve dashboard state and actions.
+  使用 `axum` 构建的 Rust 本地 daemon，负责提供 dashboard 状态与动作接口。
+- Shared Rust contracts between the desktop app and the daemon.
+  桌面端与 daemon 之间使用共享 Rust 契约，避免状态模型漂移。
 
-- DAG 形式展示任务流、节点状态、分支与测试快照
-- 右侧详情面板支持代码、测试、调试、覆盖率、评审、CI/CD 多视图切换
-- 通过本地 daemon 驱动动作，例如生成测试、启动调试、应用修复、重新运行测试
-- 前后端共享 Rust 数据契约，避免桌面端与本地服务状态漂移
+## Current Capabilities / 当前能力
 
-## 技术栈
+- Visual DAG of tasks, dependencies, progress, and test snapshots.
+  用 DAG 展示任务、依赖、进度和测试快照。
+- Detail views for code, tests, debugging, coverage, review, and CI/CD.
+  提供代码、测试、调试、覆盖率、评审和 CI/CD 多视图详情面板。
+- Local actions such as generating tests, starting debug flow, applying fixes, and re-running checks.
+  支持本地动作，例如生成测试、启动调试、应用修复和重新运行检查。
+- A reference CLI and legacy API/Web prototypes kept for comparison and future migration work.
+  保留参考 CLI 和旧的 API/Web 原型，便于对比和后续迁移。
+
+## Tech Stack / 技术栈
 
 - Desktop UI: Rust, `egui`, `eframe`
 - Local runtime: Rust, `axum`, `tokio`
 - Shared contracts: Rust, `serde`
-- Workspace tooling: `pnpm` + Cargo workspace
-- Legacy reference implementations: TypeScript CLI / Node API / Web prototype
+- Workspace tooling: `pnpm`, Cargo workspace
+- Legacy references: TypeScript CLI, Node API, Rust Web prototype
 
-## 项目结构
+## Repository Layout / 仓库结构
 
 ```text
 omniterm/
-├── apps/api                   # Node/Fastify 参考实现，保留契约镜像
-├── apps/cli                   # 最小 CLI 入口
-├── apps/desktop               # Rust 原生桌面前端
-├── apps/locald                # Rust 本地 daemon
-├── apps/web                   # 旧的 Rust Web 原型，保留作参考
-├── packages/core              # 产品蓝图与核心 TS 包
-├── packages/dashboard-contracts # 前后端共享 Rust 契约
-└── docs                       # 产品、架构、路线图文档
+├── apps/api                    # Node/Fastify reference implementation / Node 参考实现
+├── apps/cli                    # Minimal CLI entry / 最小 CLI 入口
+├── apps/desktop                # Rust native desktop frontend / Rust 原生桌面前端
+├── apps/locald                 # Rust local daemon / Rust 本地 daemon
+├── apps/web                    # Legacy Rust web prototype / 旧的 Rust Web 原型
+├── packages/core               # Product blueprint and TS domain package / 产品蓝图与 TS 领域包
+├── packages/dashboard-contracts # Shared Rust contracts / 共享 Rust 契约
+└── docs                        # Product, architecture, roadmap / 产品、架构、路线图文档
 ```
 
-## 快速开始
+## Quick Start / 快速开始
 
-### 环境要求
+### Requirements / 环境要求
 
 - Node.js 20+
 - pnpm 10+
 - Rust stable
 
-### 本地运行
+### Run Locally / 本地运行
 
 ```bash
 git clone https://github.com/biaoma-ty/omniterm.git
@@ -53,47 +65,64 @@ pnpm install
 pnpm dev
 ```
 
-这会同时启动：
+This starts:
 
-- `apps/locald`：本地 daemon，默认监听 `http://127.0.0.1:8787`
-- `apps/desktop`：Rust 原生桌面应用
+- `apps/locald` on `http://127.0.0.1:8787`
+- `apps/desktop` as the native desktop application
 
-## 常用命令
+这会启动：
+
+- 监听在 `http://127.0.0.1:8787` 的 `apps/locald`
+- 作为原生桌面应用运行的 `apps/desktop`
+
+## Common Commands / 常用命令
 
 ```bash
-pnpm dev            # 启动 locald + desktop
-pnpm dev:desktop    # 只启动桌面端
-pnpm dev:local      # 只启动本地 daemon
-pnpm dev:cli        # 启动 CLI 概念控制台
-pnpm dev:api        # 启动旧的 Node API 参考实现
-pnpm build          # 构建 core + Rust workspace + cli
-pnpm typecheck      # TS typecheck + cargo check --workspace
-pnpm start          # 启动 locald
-pnpm start:desktop  # 以 release 模式启动桌面端
+pnpm dev            # Start locald + desktop / 启动 locald + desktop
+pnpm dev:desktop    # Start desktop only / 只启动桌面端
+pnpm dev:local      # Start local daemon only / 只启动本地 daemon
+pnpm dev:cli        # Start CLI prototype / 启动 CLI 原型
+pnpm dev:api        # Start Node API reference / 启动 Node API 参考实现
+pnpm build          # Build core + Rust workspace + cli / 构建 core + Rust workspace + cli
+pnpm typecheck      # TS typecheck + cargo check --workspace / TS 类型检查 + cargo check --workspace
+pnpm start          # Start local daemon / 启动本地 daemon
+pnpm start:desktop  # Start desktop in release mode / 以 release 模式启动桌面端
 ```
 
-## 当前状态
+## Project Status / 项目状态
 
-这个仓库目前是一个原型验证项目，不是稳定发行版。当前重点是验证以下方向是否成立：
+This repository is still a prototype, not a production release.
 
-- 本地优先的 agent runtime
-- 桌面端任务视图而不是浏览器页面
-- 可审计的动作流与可视化反馈
-- 测试、调试、修复建议的统一工作流
+当前仓库仍然是原型阶段，不是稳定发行版。
 
-当前还没有做的内容包括：
+The current focus is:
 
-- 持久化状态存储
-- 真正的 shell / PTY 执行链路
-- 仓库索引与长期记忆系统
-- 多项目 / 多工作区管理
+- Validating a desktop-first AI development workflow.
+  验证桌面优先的 AI 开发工作流。
+- Building a local runtime that can drive inspect, debug, test, and fix loops.
+  构建能够驱动 inspect、debug、test、fix 闭环的本地运行时。
+- Establishing clear shared contracts and a maintainable workspace structure.
+  建立清晰的共享契约和可维护的工作区结构。
 
-## 设计文档
+Still missing:
 
-- [产品设计](./docs/product.md)
-- [技术架构](./docs/architecture.md)
-- [路线图](./docs/roadmap.md)
+- Persistent storage
+  持久化存储
+- Real shell / PTY execution runtime
+  真正的 shell / PTY 执行运行时
+- Repository indexing and durable memory
+  仓库索引与长期记忆
+- Multi-workspace support
+  多工作区支持
 
-## License
+## Documents / 设计文档
+
+- [Product / 产品设计](./docs/product.md)
+- [Architecture / 技术架构](./docs/architecture.md)
+- [Roadmap / 路线图](./docs/roadmap.md)
+
+## License / 许可证
+
+Licensed under the [Apache License 2.0](./LICENSE).
 
 本项目采用 [Apache License 2.0](./LICENSE)。

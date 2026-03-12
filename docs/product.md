@@ -1,92 +1,140 @@
-# 产品设计
+# Product Design / 产品设计
 
-## 1. 产品定义
+## 1. Product Definition / 产品定义
 
-OmniTerm 的目标不是把 LLM 接进 terminal，而是把 terminal 升级成 AI 开发的主操作界面。
+OmniTerm is not trying to bolt an LLM onto a terminal. It is trying to turn local development work into a goal-driven AI workbench with visible execution loops.
+
+OmniTerm 的目标不是把 LLM 简单接进终端，而是把本地开发工作升级成一个以目标驱动、执行过程可见的 AI 工作台。
+
+One-line definition:
 
 一句话定义：
 
-> 一个以目标为输入、以执行闭环为核心、以长期记忆为资产的 AI 原生开发工作台。
+> A local-first AI development workbench that turns goals into inspectable execution loops and reusable project memory.  
+> 一个本地优先的 AI 开发工作台，把用户目标转成可审计的执行闭环和可复用的项目记忆。
 
-## 2. 为什么现有方案不够
+## 2. Why Existing Tools Are Not Enough / 为什么现有方案不够
 
-今天主流的 AI 编程体验仍然有四个断层：
+Current AI coding workflows still split the job across separate surfaces:
 
-- AI 知道代码片段，但不知道真实运行环境
-- 终端能执行命令，但不能理解任务意图
-- IDE 能编辑文件，但不能完整编排操作链
-- 上下文主要停留在单轮对话，无法形成长期工作记忆
+当前 AI 编程流程仍然被拆在多个表面之间：
 
-结果是：用户仍然要在“想什么、看什么、改什么、跑什么、验什么”之间手工切换。
+- Chat tools understand prompts, but not the live runtime context.
+  聊天工具理解 prompt，但不理解实时运行环境。
+- Terminals can execute commands, but do not model intent.
+  终端可以执行命令，但不能建模任务意图。
+- IDEs can edit files, but usually do not own the full execution loop.
+  IDE 可以编辑文件，但通常不掌控完整执行闭环。
+- Context often disappears after a conversation instead of becoming long-term working memory.
+  上下文往往在单轮对话后消失，无法转成长期工作记忆。
 
-## 3. 核心用户
+The result is constant manual switching between planning, editing, running, checking, and explaining.
 
-- AI-first 工程师：希望把需求拆解、修改、测试、提交尽量交给 agent
-- Infra / SRE：需要在多进程、多日志、多环境之间快速定位和执行
-- 技术产品经理：会写 prompt、懂结构化任务，但不想被低层命令绑住
+结果是用户仍然需要在规划、修改、运行、验证、解释之间频繁手工切换。
 
-## 4. 核心任务
+## 3. Core Users / 核心用户
 
-- 给系统一个目标，让它自己理解当前仓库与环境
-- 让系统提出行动方案，并说明为什么这么做
-- 让系统在授权边界内自动执行修改、测试、验证
-- 让系统记住项目约定、历史决策、失败经验
-- 让系统支持并行 agent lanes，而不是单线程问答
+- AI-first engineers who want agents to handle more of the implementation loop.
+  希望 agent 接管更多实现闭环的 AI-first 工程师。
+- Infra and SRE users who need fast inspection across processes, logs, and environments.
+  需要在进程、日志和环境之间快速定位问题的 Infra / SRE 用户。
+- Technical PMs or builders who can think in structured tasks but do not want to operate at shell-command level all the time.
+  能用结构化任务思考，但不想一直停留在 shell 命令层的技术产品经理或 builder。
 
-## 5. 产品原则
+## 4. Core Jobs To Be Done / 核心任务
 
-- Goal first：用户先给结果，再给细节
-- Context is live：上下文来自实时工作区，不是静态聊天记录
-- Actions are inspectable：每个动作都要能预览、解释、回放
-- Memory compounds：每次成功和失败都应转成可复用经验
-- Human owns boundaries：权限、成本、风险边界必须由人定义
-- One surface, many loops：聊天、命令、编辑、验证不应该分裂成多个界面
+- Accept a goal instead of a low-level command list.
+  接收“目标”，而不是低层命令清单。
+- Understand the current repository and execution environment before acting.
+  在执行前理解当前仓库和运行环境。
+- Propose actions with reasoning, risk, and expected validation steps.
+  给出带理由、风险和验证方式的行动方案。
+- Execute edits and validation steps within defined local boundaries.
+  在已定义的本地边界内执行修改和验证。
+- Preserve project conventions, decisions, and repeated lessons.
+  保留项目约定、历史决策和重复经验。
 
-## 6. 北极星体验
+## 5. Product Principles / 产品原则
+
+- Goal first. Users describe the outcome before the implementation path.
+  Goal first。用户先描述结果，再补充实现路径。
+- Context is live. Context comes from the workspace, not only from chat history.
+  Context is live。上下文来自工作区，而不只是聊天历史。
+- Actions are inspectable. Every important action should be explainable and reviewable.
+  Actions are inspectable。每个关键动作都应可解释、可审查。
+- Memory compounds. Successes and failures should improve future execution.
+  Memory compounds。成功和失败都应转成未来可复用经验。
+- Human owns boundaries. Permissions, cost, and risk thresholds belong to the user.
+  Human owns boundaries。权限、成本和风险边界必须由用户掌控。
+
+## 6. North-Star Experience / 北极星体验
+
+User input:
 
 用户输入：
 
 ```text
-把这个仓库的构建速度提到 2 倍，并给出最小风险改造方案
+Double this repository's build speed and give me the lowest-risk rollout plan.
+把这个仓库的构建速度提到 2 倍，并给出最小风险改造方案。
 ```
+
+The system should complete the following loop:
 
 系统应自动完成以下闭环：
 
-1. 感知仓库结构、包管理器、构建链路、测试入口、CI 约束
-2. 建立任务图和候选方案
-3. 预测每种方案的收益、风险、影响范围
-4. 请求必要授权
-5. 修改代码或配置
-6. 运行验证
-7. 生成变更说明、风险清单和下一步建议
-8. 把结论沉淀到项目记忆
+1. Inspect the repository, scripts, processes, tests, and constraints.
+   检查仓库、脚本、进程、测试和约束。
+2. Build task hypotheses and candidate plans.
+   生成任务假设和候选方案。
+3. Estimate impact, risk, and scope.
+   评估收益、风险和影响范围。
+4. Ask for permission when needed.
+   在必要时申请授权。
+5. Apply code or configuration changes.
+   修改代码或配置。
+6. Run verification steps.
+   执行验证步骤。
+7. Summarize changes, risks, and next steps.
+   总结改动、风险和下一步建议。
+8. Save durable lessons into project memory.
+   把结论沉淀到项目记忆中。
 
-## 7. 必须具备的产品能力
+## 7. Required Capabilities / 必须具备的能力
 
-### 7.1 Workspace Graph
+### 7.1 Workspace Graph / 工作区图谱
 
-系统需要维护一个活的工作区模型，至少包含：
+The system needs a live model of:
 
-- 文件树与模块依赖
-- 运行进程与端口
-- Git 变更面
-- 命令执行历史
-- 测试与构建入口
-- 服务与日志关系
+系统需要维护一份实时工作区模型，至少包含：
 
-### 7.2 Intent Compiler
+- File tree and module relationships
+  文件树和模块关系
+- Running processes and ports
+  运行中的进程和端口
+- Git state and active changes
+  Git 状态和当前改动面
+- Build and test entry points
+  构建和测试入口
+- Service and log relationships
+  服务与日志关系
 
-用户说的是目标语言，系统需要把自然语言编译成：
+### 7.2 Intent Compilation / 意图编译
 
-- 任务意图
-- 约束条件
-- 风险等级
-- 所需工具
-- 预期验证标准
+Natural language should be compiled into:
 
-### 7.3 Execution Graph
+自然语言应被编译为：
 
-不是“生成一个 bash 命令”就结束，而是要把任务拆成一张可恢复的执行图：
+- task intent / 任务意图
+- constraints / 约束条件
+- risk level / 风险等级
+- required tools / 所需工具
+- expected validation criteria / 预期验证标准
+
+### 7.3 Execution Graph / 执行图
+
+This product should not stop at generating a command. It should turn work into a resumable execution graph:
+
+这个产品不能止步于生成命令，而应把任务组织成可恢复的执行图：
 
 - Inspect
 - Plan
@@ -96,59 +144,67 @@ OmniTerm 的目标不是把 LLM 接进 terminal，而是把 terminal 升级成 A
 - Explain
 - Learn
 
-### 7.4 Permission and Policy
+### 7.4 Local Policy and Safety / 本地策略与安全边界
 
-AI 原生终端必须先天内置权限系统：
+- Read access should be easy.
+  读权限应当默认轻量。
+- Write and network actions should be policy-controlled.
+  写文件和网络动作应受策略控制。
+- High-risk actions should require explicit confirmation.
+  高风险动作应要求显式确认。
+- Important actions should leave an audit trail.
+  关键动作应保留审计轨迹。
 
-- 读文件默认允许
-- 写文件需要策略控制
-- 执行网络命令需要显式边界
-- 高风险动作必须二次确认
-- 每个动作都要保留审计记录
+### 7.5 Durable Memory / 长期记忆
 
-### 7.5 Durable Memory
+At minimum:
 
-要形成长期复利，至少要有三类记忆：
+至少包括：
 
-- Repo memory：项目结构、编码规范、常见命令、失败案例
-- User memory：偏好、授权习惯、表达风格、风险偏好
-- Session memory：当前目标、临时假设、执行结果、待确认项
+- Repo memory for project conventions and recurring pitfalls
+  仓库记忆，记录项目约定和常见坑
+- User memory for preferences and authorization habits
+  用户记忆，记录偏好和授权习惯
+- Session memory for current goals, assumptions, and unresolved questions
+  会话记忆，记录当前目标、假设和待确认项
 
-### 7.6 Multi-Agent Lanes
+## 8. MVP Scope / MVP 边界
 
-顶级体验不应该只有一个 agent 串行干活，而应支持：
+The first version should stay narrow:
 
-- 主协调 agent
-- 代码 agent
-- 测试 agent
-- 调研 agent
-- Review agent
+第一版应刻意收窄：
 
-每个 lane 有自己的上下文窗和责任范围，主界面只展示合并后的行动面板。
+- local-first
+  本地优先
+- repository-focused
+  聚焦代码仓库
+- inspect -> plan -> edit -> verify
+  优先跑通 inspect -> plan -> edit -> verify
+- single user, single repo, single active session
+  优先支持单用户、单仓库、单活跃会话
+- replayable and interruptible
+  必须可回放、可中断
 
-## 8. MVP 边界
+## 9. Success Metrics / 成功指标
 
-第一版不要试图做“万能 AI OS”，只做最痛的最短闭环：
+- Time from goal to credible plan under 30 seconds
+  从目标到可信方案的时间低于 30 秒
+- Common repository tasks no longer require manual command authoring most of the time
+  高频仓库任务大多数情况下不再需要用户手写命令
+- User trust in automatic execution grows over time
+  用户对自动执行的信任持续提升
+- Repeated explanations and repeated failures decrease because memory improves
+  因长期记忆存在而减少重复解释和重复失败
 
-- 本地优先，不依赖云端状态才能工作
-- 面向代码仓库，不先做通用办公自动化
-- 优先支持 inspect -> plan -> edit -> verify
-- 优先支持单仓库、单用户、单会话
-- 必须可回放、可解释、可中断
+## 10. Moat / 护城河
 
-## 9. 成功指标
+The moat is not “how many models are plugged in.” The moat is:
 
-- 从目标到可执行方案的时间 < 30 秒
-- 80% 常见仓库任务无需用户手写具体命令
-- 用户对 AI 自动执行步骤的接受率持续提升
-- 仓库级长期记忆能显著减少重复解释和重复失败
-- 高风险动作的误触发率接近 0
+护城河不在于“接了多少模型”，而在于：
 
-## 10. 护城河判断
-
-这个产品真正的护城河不在模型接入数量，而在三件事：
-
-- 是否建立了高质量 workspace graph
-- 是否把执行过程做成可恢复、可审计的 execution graph
-- 是否拥有长期有效的 repo memory 和 user memory
-
+- a high-quality workspace graph
+  高质量工作区图谱
+- a recoverable and inspectable execution graph
+  可恢复、可审计的执行图
+- durable project memory and user memory
+  长效的项目记忆和用户记忆
