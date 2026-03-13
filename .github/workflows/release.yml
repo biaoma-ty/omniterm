@@ -17,8 +17,63 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  validate-release:
+    name: Validate Release Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libgl1-mesa-dev \
+            libudev-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.12.4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build outputs
+        uses: swatinem/rust-cache@v2
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck default workspace
+        run: pnpm typecheck
+
+      - name: Check legacy local wrapper
+        run: cargo check -p omniterm-locald --locked
+
+      - name: Build default release target
+        run: pnpm build
+
   build-desktop:
     name: Package Desktop (${{ matrix.label }})
+    needs: validate-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -91,6 +146,7 @@ jobs:
 
   build-locald:
     name: Package Local Wrapper
+    needs: validate-release
     runs-on: ubuntu-latest
 
     steps:
