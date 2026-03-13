@@ -32,7 +32,11 @@ pub fn create_dashboard_state() -> DashboardState {
 }
 
 pub fn refresh_derived_state(state: &mut DashboardState) {
-    let done = state.tasks.iter().filter(|task| task.status == "done").count() as u16;
+    let done = state
+        .tasks
+        .iter()
+        .filter(|task| task.status == "done")
+        .count() as u16;
     let running = state
         .tasks
         .iter()
@@ -498,46 +502,161 @@ fn build_tests() -> Vec<DashboardTest> {
 }
 
 fn test_line(n: u16, t: &str, hl: Option<bool>) -> TestCodeLine {
-    TestCodeLine {
-        n,
-        t: t.into(),
-        hl,
-    }
+    TestCodeLine { n, t: t.into(), hl }
 }
 
 fn build_code_lines() -> Vec<CodeLine> {
     vec![
         code_line(1, "// MetricCard component", None, None, None, None),
-        code_line(2, "// Renders a single KPI card with sparkline", None, None, None, None),
+        code_line(
+            2,
+            "// Renders a single KPI card with sparkline",
+            None,
+            None,
+            None,
+            None,
+        ),
         code_line(3, "", None, None, None, None),
         code_line(4, "interface MetricCardProps {", None, None, None, None),
         code_line(5, "  metric: Metric;", None, None, None, None),
         code_line(6, "}", None, None, None, None),
         code_line(7, "", None, None, None, None),
-        code_line(8, "export function MetricCard({ metric }: MetricCardProps) {", Some(true), Some(true), None, None),
-        code_line(9, "  const trend = metric.trend;", Some(true), Some(true), None, None),
-        code_line(10, "  const isPositive = trend >= 0;", Some(true), Some(true), None, None),
+        code_line(
+            8,
+            "export function MetricCard({ metric }: MetricCardProps) {",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            9,
+            "  const trend = metric.trend;",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            10,
+            "  const isPositive = trend >= 0;",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
         code_line(11, "", None, None, None, None),
         code_line(12, "  return (", Some(true), Some(true), None, None),
-        code_line(13, "    <div className=\"group relative p-4 rounded-xl\"", Some(true), Some(true), None, None),
-        code_line(14, "         border bg-card hover:border-primary/50\">", Some(true), Some(true), None, None),
-        code_line(15, "      <p className=\"text-xs text-muted\">", Some(true), Some(true), None, None),
-        code_line(16, "        {metric.label}", Some(true), Some(true), None, None),
+        code_line(
+            13,
+            "    <div className=\"group relative p-4 rounded-xl\"",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            14,
+            "         border bg-card hover:border-primary/50\">",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            15,
+            "      <p className=\"text-xs text-muted\">",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            16,
+            "        {metric.label}",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
         code_line(17, "      </p>", Some(true), None, None, None),
-        code_line(18, "      <div className=\"mt-1 flex items-end gap-2\">", Some(true), Some(true), None, None),
-        code_line(19, "        <span className=\"text-2xl font-semibold\">", Some(true), Some(true), None, None),
-        code_line(20, "          {formatNumber(metric.value)}", Some(true), Some(true), None, None),
+        code_line(
+            18,
+            "      <div className=\"mt-1 flex items-end gap-2\">",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            19,
+            "        <span className=\"text-2xl font-semibold\">",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            20,
+            "          {formatNumber(metric.value)}",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
         code_line(21, "        </span>", Some(true), None, None, None),
-        code_line(22, "        <span", Some(true), Some(true), None, Some(true)),
-        code_line(23, "          className={cn(\"text-sm\",", Some(true), None, None, Some(true)),
-        code_line(24, "            isPositive ? \"text-green\" : \"text-red\"", Some(false), None, None, Some(true)),
+        code_line(
+            22,
+            "        <span",
+            Some(true),
+            Some(true),
+            None,
+            Some(true),
+        ),
+        code_line(
+            23,
+            "          className={cn(\"text-sm\",",
+            Some(true),
+            None,
+            None,
+            Some(true),
+        ),
+        code_line(
+            24,
+            "            isPositive ? \"text-green\" : \"text-red\"",
+            Some(false),
+            None,
+            None,
+            Some(true),
+        ),
         code_line(25, "          )}", Some(false), None, None, None),
         code_line(26, "        >", Some(true), None, None, None),
-        code_line(27, "          {isPositive ? \"↑\" : \"↓\"} {Math.abs(trend)}%", Some(false), None, None, None),
+        code_line(
+            27,
+            "          {isPositive ? \"↑\" : \"↓\"} {Math.abs(trend)}%",
+            Some(false),
+            None,
+            None,
+            None,
+        ),
         code_line(28, "        </span>", Some(true), None, None, None),
         code_line(29, "      </div>", Some(true), None, None, None),
-        code_line(30, "      <div className=\"mt-3\">", Some(true), Some(true), None, None),
-        code_line(31, "        <Sparkline data={metric.sparkData} />", Some(true), Some(true), None, None),
+        code_line(
+            30,
+            "      <div className=\"mt-3\">",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
+        code_line(
+            31,
+            "        <Sparkline data={metric.sparkData} />",
+            Some(true),
+            Some(true),
+            None,
+            None,
+        ),
         code_line(32, "      </div>", Some(true), None, None, None),
         code_line(33, "    </div>", Some(true), None, None, None),
         code_line(34, "  );", Some(true), None, None, None),

@@ -7,6 +7,5 @@ repository = "https://github.com/biaoma-ty/omniterm"
 
 [dependencies]
 dashboard-contracts = { path = "../../packages/dashboard-contracts" }
+dashboard-runtime = { path = "../../packages/dashboard-runtime" }
 eframe = "0.27.2"
-serde_json = "1.0"
-ureq = { version = "2.12.1", features = ["json"] }

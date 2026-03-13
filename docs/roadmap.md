@@ -11,12 +11,13 @@ Turn the concept into a workspace that can keep evolving.
 Scope:
 
 - establish the monorepo and shared contracts
-- define the desktop + local daemon split
+- define the single-desktop + embedded-runtime default architecture
 - document product direction, architecture, and roadmap
 
 Exit criteria:
 
-- desktop and daemon can start locally
+- the desktop app starts locally
+- embedded runtime transitions work without external services
 - core docs are usable
 - the repository can support future packages without rework
 

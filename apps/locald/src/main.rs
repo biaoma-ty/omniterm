@@ -1,22 +1,18 @@
-mod actions;
-mod seed;
-
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
-use actions::{reduce_dashboard_state, DashboardAction};
 use axum::extract::{Path, State};
 use axum::http::{Method, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dashboard_contracts::{DashboardEnvelope, DashboardState};
-use seed::create_dashboard_state;
+use dashboard_runtime::{DashboardAction, RuntimeStore};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 #[derive(Clone)]
 struct AppState {
-    dashboard: Arc<RwLock<DashboardState>>,
+    runtime: Arc<RwLock<RuntimeStore>>,
 }
 
 #[derive(serde::Serialize)]
@@ -34,12 +30,13 @@ struct ErrorResponse {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            std::env::var("RUST_LOG").unwrap_or_else(|_| "omniterm_locald=info,tower_http=info".into()),
+            std::env::var("RUST_LOG")
+                .unwrap_or_else(|_| "omniterm_locald=info,tower_http=info".into()),
         )
         .init();
 
     let state = AppState {
-        dashboard: Arc::new(RwLock::new(create_dashboard_state())),
+        runtime: Arc::new(RwLock::new(RuntimeStore::new())),
     };
 
     let app = Router::new()
@@ -62,7 +59,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let address: SocketAddr = format!("{host}:{port}").parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
 
-    info!("omniterm-locald listening on http://{}", listener.local_addr()?);
+    info!(
+        "omniterm-locald listening on http://{}",
+        listener.local_addr()?
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -76,10 +76,10 @@ async fn health() -> Json<HealthResponse> {
 
 async fn get_dashboard(State(state): State<AppState>) -> Json<DashboardState> {
     let dashboard = state
-        .dashboard
+        .runtime
         .read()
         .expect("dashboard state lock poisoned")
-        .clone();
+        .snapshot();
     Json(dashboard)
 }
 
@@ -96,12 +96,11 @@ async fn dispatch_action(
         )
     })?;
 
-    let mut guard = state
-        .dashboard
+    let next = state
+        .runtime
         .write()
-        .expect("dashboard state lock poisoned");
-    let next = reduce_dashboard_state(&guard, action);
-    *guard = next.clone();
+        .expect("dashboard state lock poisoned")
+        .dispatch(action);
 
     Ok(Json(DashboardEnvelope { state: next }))
 }

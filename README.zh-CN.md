@@ -4,7 +4,7 @@
 
 ```text
 本地优先的 AI 开发工作台
-Rust 原生桌面前端 + Rust 本地运行时
+单个 Rust 原生桌面壳 + 内嵌 runtime
 这是原型仓库，不是生产软件
 ```
 
@@ -20,17 +20,19 @@ Rust 原生桌面前端 + Rust 本地运行时
 
 ## 当前形态
 
-当前真正可用的本地链路是：
+当前真正默认可用的链路只有一条：
 
 - `apps/desktop`
-  基于 `egui` + `eframe` 的 Rust 原生桌面 UI
-- `apps/locald`
-  基于 `axum` + `tokio` 的 Rust 本地 daemon
+  基于 `egui` + `eframe` 的 Rust 原生桌面应用
+- `packages/dashboard-runtime`
+  内嵌在桌面进程里的 runtime store、seed 和 reducer
 - `packages/dashboard-contracts`
-  desktop 和 daemon 之间共享的 Rust 状态模型
+  UI 和 runtime 共用的 Rust 状态模型
 
-仓库里还保留了几条旧的参考实现：
+仓库里还保留了一些旧的参考实现：
 
+- `apps/locald`
+  同一套 runtime 的 legacy HTTP 包装层
 - `apps/api`
   旧的 Node/Fastify 后端
 - `apps/web`
@@ -40,12 +42,11 @@ Rust 原生桌面前端 + Rust 本地运行时
 
 ## 运行时接口
 
-`apps/locald` 当前只暴露一个很小的本地 API：
+默认运行时接口是进程内 action dispatch：
 
 ```text
-GET  /health
-GET  /api/dashboard
-POST /api/dashboard/actions/{action}
+snapshot()
+dispatch(action)
 ```
 
 当前支持的动作：
@@ -59,14 +60,16 @@ apply-fix
 reset
 ```
 
+如果你显式运行 `apps/locald`，它会把同一套状态机包装成一个本地 HTTP 兼容层。
+
 ## 架构
 
 ```mermaid
 flowchart LR
     User["用户"] --> Desktop["apps/desktop"]
-    Desktop --> Locald["apps/locald"]
-    Desktop --> Contracts["packages/dashboard-contracts"]
-    Locald --> Contracts
+    Desktop --> Runtime["packages/dashboard-runtime"]
+    Runtime --> Contracts["packages/dashboard-contracts"]
+    Locald["apps/locald（legacy）"] -. 包装 .-> Runtime
     Desktop -. 参考 .-> Web["apps/web"]
     Desktop -. 参考 .-> CLI["apps/cli"]
     Locald -. 参考 .-> API["apps/api"]
@@ -79,12 +82,13 @@ omniterm/
 ├── apps/
 │   ├── api/                   # 旧的 Node API
 │   ├── cli/                   # 最小 CLI 原型
-│   ├── desktop/               # 原生桌面前端
-│   ├── locald/                # 本地运行时 daemon
+│   ├── desktop/               # 原生桌面应用
+│   ├── locald/                # legacy HTTP 包装层
 │   └── web/                   # 旧的 Rust Web 前端
 ├── packages/
 │   ├── core/                  # TS 产品与领域包
-│   └── dashboard-contracts/   # 共享 Rust 契约 crate
+│   ├── dashboard-contracts/   # 共享 Rust 契约 crate
+│   └── dashboard-runtime/     # 内嵌 runtime crate
 └── docs/
     ├── product(.zh-CN).md
     ├── architecture(.zh-CN).md
@@ -93,13 +97,19 @@ omniterm/
 
 ## 启动
 
-环境要求：
+默认运行要求：
 
-- Node.js 20+
-- pnpm 10+
 - Rust stable
 
-拉取并启动：
+最小启动路径：
+
+```bash
+git clone https://github.com/biaoma-ty/omniterm.git
+cd omniterm
+cargo run -p omniterm-desktop
+```
+
+Monorepo 脚本路径：
 
 ```bash
 git clone https://github.com/biaoma-ty/omniterm.git
@@ -110,21 +120,26 @@ pnpm dev
 
 这会启动：
 
-- 监听在 `http://127.0.0.1:8787` 的 `apps/locald`
 - 作为原生桌面应用运行的 `apps/desktop`
+- 同进程内嵌的 runtime
+
+`pnpm` 只在 legacy JS 包和全仓库验证脚本里需要。
 
 常用命令：
 
 ```bash
-pnpm dev            # locald + desktop
-pnpm dev:desktop    # 只启动桌面端
-pnpm dev:local      # 只启动本地 daemon
+cargo run -p omniterm-desktop                     # 纯 Rust 默认路径
+cargo run --manifest-path apps/locald/Cargo.toml # legacy HTTP 包装层
+pnpm dev            # 桌面应用 + 内嵌 runtime
+pnpm dev:desktop    # 等同于 pnpm dev
+pnpm dev:local      # legacy 本地 daemon 包装层
 pnpm dev:cli        # CLI 原型
 pnpm dev:api        # Node API 参考实现
 pnpm build          # core + Rust workspace + cli
 pnpm typecheck      # TS + cargo check --workspace
-pnpm start          # 启动本地 daemon
-pnpm start:desktop  # 以 release 模式启动桌面端
+pnpm start          # 以 release 模式启动桌面应用
+pnpm start:desktop  # 以 release 模式启动桌面应用
+pnpm start:local    # 以 release 模式启动 legacy daemon
 ```
 
 ## 现在什么是真的，什么还是假的
@@ -132,7 +147,7 @@ pnpm start:desktop  # 以 release 模式启动桌面端
 已经是真的：
 
 - Rust 原生桌面应用
-- Rust 本地 daemon
+- Rust 内嵌 runtime
 - 共享 Rust 契约层
 - 本地状态流转闭环
 
@@ -151,6 +166,7 @@ pnpm start:desktop  # 以 release 模式启动桌面端
 - 不是浏览器优先应用
 - 不是通用聊天外壳
 - 还不是生产可用的 agent runtime
+- 默认也不是多进程系统
 
 ## 文档
 

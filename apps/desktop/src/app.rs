@@ -1,5 +1,4 @@
 use std::collections::{BTreeSet, HashMap};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use dashboard_contracts::{
@@ -13,7 +12,7 @@ use eframe::egui::{
     Stroke, TextEdit, TopBottomPanel, Ui, Vec2,
 };
 
-use crate::api::{dispatch_dashboard_action, fetch_dashboard};
+use dashboard_runtime::{DashboardAction, RuntimeStore};
 
 const BG: Color32 = Color32::from_rgb(0x07, 0x07, 0x0b);
 const SURFACE: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x12);
@@ -52,15 +51,6 @@ pub fn launch() -> eframe::Result<()> {
     )
 }
 
-#[derive(Clone)]
-enum NetworkMessage {
-    Dashboard(Result<DashboardState, String>),
-    Action {
-        action: String,
-        result: Result<DashboardState, String>,
-    },
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailTab {
     Code,
@@ -72,76 +62,57 @@ enum DetailTab {
 }
 
 pub struct NexusDesktopApp {
-    dashboard: Option<DashboardState>,
+    runtime: RuntimeStore,
+    dashboard: DashboardState,
     selected_id: Option<String>,
     input_text: String,
     error: Option<String>,
-    pending_action: Option<String>,
-    request_in_flight: bool,
-    tx: Sender<NetworkMessage>,
-    rx: Receiver<NetworkMessage>,
     active_tab: DetailTab,
     expanded_test: Option<u16>,
     breakpoints: BTreeSet<u16>,
     elapsed_anchor: Option<(u16, Instant)>,
-    last_bootstrap_attempt: Instant,
 }
 
 impl NexusDesktopApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_theme(&cc.egui_ctx);
 
-        let (tx, rx) = channel();
+        let runtime = RuntimeStore::new();
+        let dashboard = runtime.snapshot();
+
         let mut app = Self {
-            dashboard: None,
-            selected_id: None,
+            selected_id: Some(dashboard.selected_task_id.clone()),
+            runtime,
+            dashboard,
             input_text: String::new(),
             error: None,
-            pending_action: None,
-            request_in_flight: false,
-            tx,
-            rx,
             active_tab: DetailTab::Tests,
             expanded_test: Some(1),
             breakpoints: BTreeSet::from([8, 14]),
             elapsed_anchor: None,
-            last_bootstrap_attempt: Instant::now() - Duration::from_secs(3),
         };
-        app.spawn_fetch();
+        app.apply_dashboard(app.dashboard.clone());
         app
     }
 
-    fn spawn_fetch(&mut self) {
-        if self.request_in_flight {
+    fn dispatch_action(&mut self, action: &str) {
+        let Some(action) = DashboardAction::from_path(action) else {
+            self.error = Some(format!("Unknown local action: {action}"));
             return;
+        };
+
+        let action_name = action;
+        let dashboard = self.runtime.dispatch(action);
+        if matches!(
+            action_name,
+            DashboardAction::StartDebug
+                | DashboardAction::GenerateTests
+                | DashboardAction::ApplyFix
+        ) {
+            self.selected_id = Some("cards".into());
         }
-
-        self.request_in_flight = true;
-        self.last_bootstrap_attempt = Instant::now();
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(NetworkMessage::Dashboard(fetch_dashboard()));
-        });
-    }
-
-    fn spawn_action(&mut self, action: &str) {
-        if self.request_in_flight {
-            return;
-        }
-
         self.error = None;
-        self.pending_action = Some(action.to_string());
-        self.request_in_flight = true;
-
-        let tx = self.tx.clone();
-        let action_name = action.to_string();
-        std::thread::spawn(move || {
-            let result = dispatch_dashboard_action(&action_name);
-            let _ = tx.send(NetworkMessage::Action {
-                action: action_name,
-                result,
-            });
-        });
+        self.apply_dashboard(dashboard);
     }
 
     fn apply_dashboard(&mut self, dashboard: DashboardState) {
@@ -158,43 +129,7 @@ impl NexusDesktopApp {
         }
 
         self.selected_id = Some(next_selected);
-        self.dashboard = Some(dashboard);
-    }
-
-    fn poll_messages(&mut self) {
-        while let Ok(message) = self.rx.try_recv() {
-            self.request_in_flight = false;
-
-            match message {
-                NetworkMessage::Dashboard(result) => match result {
-                    Ok(state) => {
-                        self.error = None;
-                        self.apply_dashboard(state);
-                    }
-                    Err(error) => {
-                        self.error = Some(error);
-                    }
-                },
-                NetworkMessage::Action { action, result } => {
-                    self.pending_action = None;
-                    match result {
-                        Ok(state) => {
-                            if matches!(
-                                action.as_str(),
-                                "start-debug" | "generate-tests" | "apply-fix"
-                            ) {
-                                self.selected_id = Some("cards".into());
-                            }
-                            self.error = None;
-                            self.apply_dashboard(state);
-                        }
-                        Err(error) => {
-                            self.error = Some(error);
-                        }
-                    }
-                }
-            }
-        }
+        self.dashboard = dashboard;
     }
 
     fn elapsed_seconds(&self) -> u16 {
@@ -216,46 +151,11 @@ impl NexusDesktopApp {
         }
 
         if let Some(action) = infer_action_from_prompt(&input) {
-            self.spawn_action(action);
+            self.dispatch_action(action);
             self.input_text.clear();
         } else {
             self.error = Some("Prompt did not map to a known local action.".into());
         }
-    }
-
-    fn show_loading(&mut self, ctx: &Context) {
-        CentralPanel::default()
-            .frame(Frame::none().fill(BG))
-            .show(ctx, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.25);
-                    ui.label(
-                        RichText::new("OmniTerm Desktop")
-                            .size(28.0)
-                            .color(TEXT)
-                            .strong(),
-                    );
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("Connecting to local runtime…")
-                            .monospace()
-                            .color(MUTED),
-                    );
-                    ui.add_space(20.0);
-                    if ui
-                        .add(chip_button("Retry bootstrap", CYAN))
-                        .clicked()
-                    {
-                        self.spawn_fetch();
-                    }
-                    if let Some(error) = &self.error {
-                        ui.add_space(18.0);
-                        panel_card(ui, tint(ROSE, 0.12), Some(ROSE), |ui| {
-                            ui.label(RichText::new(error).monospace().color(ROSE));
-                        });
-                    }
-                });
-            });
     }
 
     fn show_top_bar(&mut self, ctx: &Context, state: &DashboardState) {
@@ -272,11 +172,8 @@ impl NexusDesktopApp {
                     ui.add_space(12.0);
 
                     let logo_rect = badge_rect(ui, vec2(24.0, 24.0));
-                    ui.painter().rect_filled(
-                        logo_rect,
-                        Rounding::same(6.0),
-                        tint(CYAN, 0.55),
-                    );
+                    ui.painter()
+                        .rect_filled(logo_rect, Rounding::same(6.0), tint(CYAN, 0.55));
                     ui.painter().text(
                         logo_rect.center(),
                         Align2::CENTER_CENTER,
@@ -285,18 +182,31 @@ impl NexusDesktopApp {
                         BG,
                     );
 
-                    ui.label(RichText::new(&state.product_name).size(18.0).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(&state.product_name)
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
                     chip(ui, &state.badge_label, CYAN);
 
                     ui.add_space(20.0);
                     panel_card(ui, CARD, Some(BORDER), |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{} done", state.summary.done)).color(CYAN));
-                            ui.label(RichText::new(format!("{} active", state.summary.running)).color(VIOLET));
+                            ui.label(
+                                RichText::new(format!("{} done", state.summary.done)).color(CYAN),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} active", state.summary.running))
+                                    .color(VIOLET),
+                            );
                             ui.label(RichText::new("·").color(DIM));
                             ui.label(
-                                RichText::new(format!("{}/{} tests", state.summary.passed, state.summary.total))
-                                    .color(LIME),
+                                RichText::new(format!(
+                                    "{}/{} tests",
+                                    state.summary.passed, state.summary.total
+                                ))
+                                .color(LIME),
                             );
                             ui.label(
                                 RichText::new(if state.summary.failed > 0 {
@@ -340,8 +250,8 @@ impl NexusDesktopApp {
                         ui.label(RichText::new("Runtime").monospace().color(ROSE).strong());
                         ui.label(RichText::new(error).monospace().color(ROSE));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.add(chip_button("Retry", CYAN)).clicked() {
-                                self.spawn_fetch();
+                            if ui.add(chip_button("Dismiss", CYAN)).clicked() {
+                                self.error = None;
                             }
                         });
                     });
@@ -370,7 +280,9 @@ impl NexusDesktopApp {
                             let response = ui.add_sized(
                                 [ui.available_width() - 8.0, 24.0],
                                 TextEdit::singleline(&mut self.input_text)
-                                    .hint_text("“给这个组件加测试” · “调试第24行” · “覆盖率提到90%”")
+                                    .hint_text(
+                                        "“给这个组件加测试” · “调试第24行” · “覆盖率提到90%”",
+                                    )
                                     .font(FontId::monospace(13.0))
                                     .text_color(TEXT)
                                     .desired_width(f32::INFINITY),
@@ -383,7 +295,10 @@ impl NexusDesktopApp {
                             }
                         });
 
-                    if ui.add_sized([120.0, 42.0], chip_button("Send", CYAN)).clicked() {
+                    if ui
+                        .add_sized([120.0, 42.0], chip_button("Send", CYAN))
+                        .clicked()
+                    {
                         self.submit_prompt();
                     }
                 });
@@ -444,12 +359,7 @@ impl NexusDesktopApp {
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(&task.title)
-                                .size(18.0)
-                                .strong()
-                                .color(TEXT),
-                        );
+                        ui.label(RichText::new(&task.title).size(18.0).strong().color(TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.add(chip_button("Close", MUTED)).clicked() {
                                 self.selected_id = None;
@@ -463,7 +373,11 @@ impl NexusDesktopApp {
 
                     if let Some(git) = &task.git {
                         ui.add_space(12.0);
-                        ui.label(RichText::new(format!("Branch · {}", git.branch)).monospace().color(MUTED));
+                        ui.label(
+                            RichText::new(format!("Branch · {}", git.branch))
+                                .monospace()
+                                .color(MUTED),
+                        );
                     }
 
                     if let Some(progress) = task.progress {
@@ -510,23 +424,33 @@ impl NexusDesktopApp {
                 self.detail_tabs(ui, detail, passing_tests, open_reviews);
                 ui.add_space(10.0);
 
-                ScrollArea::vertical().id_source("detail_body").show(ui, |ui| {
-                    match self.active_tab {
+                ScrollArea::vertical()
+                    .id_source("detail_body")
+                    .show(ui, |ui| match self.active_tab {
                         DetailTab::Code => self.show_code_tab(ui, detail),
-                        DetailTab::Tests => self.show_tests_tab(ui, detail, passing_tests, failed_tests),
+                        DetailTab::Tests => {
+                            self.show_tests_tab(ui, detail, passing_tests, failed_tests)
+                        }
                         DetailTab::Debug => self.show_debug_tab(ui, detail),
                         DetailTab::Coverage => self.show_coverage_tab(ui, &detail.coverage),
                         DetailTab::Review => self.show_review_tab(ui, detail, open_reviews),
                         DetailTab::CiCd => self.show_cicd_tab(ui, detail),
-                    }
-                });
+                    });
 
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Tests: {passing_tests}/{}", detail.tests.len())).monospace().color(DIM));
-                    ui.label(RichText::new(format!("Cov: {}%", detail.coverage.lines)).monospace().color(ORANGE));
+                    ui.label(
+                        RichText::new(format!("Tests: {passing_tests}/{}", detail.tests.len()))
+                            .monospace()
+                            .color(DIM),
+                    );
+                    ui.label(
+                        RichText::new(format!("Cov: {}%", detail.coverage.lines))
+                            .monospace()
+                            .color(ORANGE),
+                    );
                     ui.label(RichText::new("Tokens: 2.4k").monospace().color(VIOLET));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("Frontend · Opus").monospace().color(DIM));
@@ -571,16 +495,7 @@ impl NexusDesktopApp {
     fn detail_actions(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             self.action_button(ui, "▶ Run All Tests", "run-all-tests", LIME);
-            self.action_button(
-                ui,
-                if self.pending_action.as_deref() == Some("generate-tests") {
-                    "… Generating"
-                } else {
-                    "⚡ Gen Tests"
-                },
-                "generate-tests",
-                CYAN,
-            );
+            self.action_button(ui, "⚡ Gen Tests", "generate-tests", CYAN);
             self.action_button(ui, "⊙ Debug Failed", "start-debug", ROSE);
             self.action_button(ui, "▦ Coverage Map", "coverage-tab", ORANGE);
             self.action_button(ui, "✦ AI Fix All", "apply-fix", VIOLET);
@@ -593,7 +508,7 @@ impl NexusDesktopApp {
             if action == "coverage-tab" {
                 self.active_tab = DetailTab::Coverage;
             } else {
-                self.spawn_action(action);
+                self.dispatch_action(action);
             }
         }
     }
@@ -615,7 +530,13 @@ impl NexusDesktopApp {
                 LIME,
             );
             tab_button(ui, &mut self.active_tab, DetailTab::Debug, "⊙ Debug", ROSE);
-            tab_button(ui, &mut self.active_tab, DetailTab::Coverage, "▦ Coverage", ORANGE);
+            tab_button(
+                ui,
+                &mut self.active_tab,
+                DetailTab::Coverage,
+                "▦ Coverage",
+                ORANGE,
+            );
             tab_button(
                 ui,
                 &mut self.active_tab,
@@ -630,7 +551,11 @@ impl NexusDesktopApp {
     fn show_code_tab(&mut self, ui: &mut Ui, detail: &DetailPanelState) {
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("⚛ {}", detail.code_file)).monospace().color(CYAN));
+                ui.label(
+                    RichText::new(format!("⚛ {}", detail.code_file))
+                        .monospace()
+                        .color(CYAN),
+                );
                 chip(ui, "+35 lines", LIME);
                 chip(ui, &format!("{}% covered", detail.code_coverage), ORANGE);
             });
@@ -647,13 +572,7 @@ impl NexusDesktopApp {
         }
     }
 
-    fn code_line_row(
-        &mut self,
-        ui: &mut Ui,
-        line: &CodeLine,
-        breakpoint: bool,
-        active_line: bool,
-    ) {
+    fn code_line_row(&mut self, ui: &mut Ui, line: &CodeLine, breakpoint: bool, active_line: bool) {
         let fill = if active_line {
             tint(GOLD, 0.12)
         } else if line.added == Some(true) {
@@ -681,7 +600,8 @@ impl NexusDesktopApp {
                         None => Color32::TRANSPARENT,
                     };
                     let coverage_rect = badge_rect(ui, vec2(4.0, 18.0));
-                    ui.painter().rect_filled(coverage_rect, Rounding::same(1.0), coverage);
+                    ui.painter()
+                        .rect_filled(coverage_rect, Rounding::same(1.0), coverage);
 
                     let marker = if breakpoint { "●" } else { "○" };
                     if ui
@@ -707,15 +627,13 @@ impl NexusDesktopApp {
                             .color(DIM),
                     );
                     ui.label(
-                        RichText::new(
-                            if line.added == Some(true) {
-                                "+"
-                            } else if line.removed == Some(true) {
-                                "−"
-                            } else {
-                                " "
-                            },
-                        )
+                        RichText::new(if line.added == Some(true) {
+                            "+"
+                        } else if line.removed == Some(true) {
+                            "−"
+                        } else {
+                            " "
+                        })
                         .monospace()
                         .color(if line.added == Some(true) { LIME } else { ROSE }),
                     );
@@ -730,7 +648,13 @@ impl NexusDesktopApp {
             });
     }
 
-    fn show_tests_tab(&mut self, ui: &mut Ui, detail: &DetailPanelState, passing: u16, failed: u16) {
+    fn show_tests_tab(
+        &mut self,
+        ui: &mut Ui,
+        detail: &DetailPanelState,
+        passing: u16,
+        failed: u16,
+    ) {
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.horizontal(|ui| {
                 for test in &detail.tests {
@@ -754,10 +678,10 @@ impl NexusDesktopApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(chip_button("⚡ Gen Missing", CYAN)).clicked() {
-                        self.spawn_action("generate-tests");
+                        self.dispatch_action("generate-tests");
                     }
                     if ui.add(chip_button("▶ Run All", LIME)).clicked() {
-                        self.spawn_action("run-all-tests");
+                        self.dispatch_action("run-all-tests");
                     }
                 });
             });
@@ -799,7 +723,11 @@ impl NexusDesktopApp {
         };
 
         Frame::none()
-            .fill(if expanded { tint(status_color, 0.08) } else { CARD })
+            .fill(if expanded {
+                tint(status_color, 0.08)
+            } else {
+                CARD
+            })
             .stroke(Stroke::new(1.0, BORDER))
             .rounding(Rounding::same(10.0))
             .inner_margin(Margin::symmetric(10.0, 8.0))
@@ -822,15 +750,19 @@ impl NexusDesktopApp {
                             ui.label(RichText::new(duration).monospace().color(DIM));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if test.status == "fail" && ui.add(chip_button("⚡ AI Fix", CYAN)).clicked() {
-                                self.spawn_action("apply-fix");
+                            if test.status == "fail"
+                                && ui.add(chip_button("⚡ AI Fix", CYAN)).clicked()
+                            {
+                                self.dispatch_action("apply-fix");
                             }
-                            if test.status == "fail" && ui.add(chip_button("⊙ Debug", ROSE)).clicked() {
+                            if test.status == "fail"
+                                && ui.add(chip_button("⊙ Debug", ROSE)).clicked()
+                            {
                                 self.active_tab = DetailTab::Debug;
-                                self.spawn_action("start-debug");
+                                self.dispatch_action("start-debug");
                             }
                             if ui.add(chip_button("▶ Run", VIOLET)).clicked() {
-                                self.spawn_action("run-all-tests");
+                                self.dispatch_action("run-all-tests");
                             }
                         });
                     })
@@ -849,7 +781,12 @@ impl NexusDesktopApp {
 
                     if let Some(error) = &test.error {
                         panel_card(ui, tint(ROSE, 0.10), Some(tint(ROSE, 0.22)), |ui| {
-                            ui.label(RichText::new("Error Output").monospace().color(ROSE).strong());
+                            ui.label(
+                                RichText::new("Error Output")
+                                    .monospace()
+                                    .color(ROSE)
+                                    .strong(),
+                            );
                             ui.add_space(4.0);
                             ui.label(RichText::new(error).monospace().color(ROSE));
                         });
@@ -877,7 +814,7 @@ impl NexusDesktopApp {
                                             .add(chip_button("⚡ Apply Fix & Re-run", CYAN))
                                             .clicked()
                                         {
-                                            self.spawn_action("apply-fix");
+                                            self.dispatch_action("apply-fix");
                                         }
                                         ui.add(chip_button("◎ Review Diff First", MUTED));
                                     });
@@ -964,17 +901,18 @@ impl NexusDesktopApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(20.0);
                     ui.label(RichText::new("⊙").size(26.0).color(ROSE));
-                    ui.label(RichText::new("No active debug session").strong().color(TEXT));
+                    ui.label(
+                        RichText::new("No active debug session")
+                            .strong()
+                            .color(TEXT),
+                    );
                     ui.label(
                         RichText::new("Click Debug on a failed test or run the debug action.")
                             .color(DIM),
                     );
                     ui.add_space(8.0);
-                    if ui
-                        .add(chip_button("⊙ Debug Failed Test", ROSE))
-                        .clicked()
-                    {
-                        self.spawn_action("start-debug");
+                    if ui.add(chip_button("⊙ Debug Failed Test", ROSE)).clicked() {
+                        self.dispatch_action("start-debug");
                     }
                 });
             });
@@ -987,7 +925,7 @@ impl NexusDesktopApp {
                 ui.label(RichText::new("Debugger Paused").strong().color(GOLD));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(chip_button("■ Stop", ROSE)).clicked() {
-                        self.spawn_action("stop-debug");
+                        self.dispatch_action("stop-debug");
                     }
                     ui.add(chip_button("↑ Step Out", MUTED));
                     ui.add(chip_button("↓ Step In", MUTED));
@@ -1023,11 +961,13 @@ impl NexusDesktopApp {
                     for variable in &scope.vars {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&variable.name).monospace().color(CYAN));
-                            ui.label(
-                                RichText::new(&variable.value)
-                                    .monospace()
-                                    .color(if variable.changed == Some(true) { GOLD } else { SOFT }),
-                            );
+                            ui.label(RichText::new(&variable.value).monospace().color(
+                                if variable.changed == Some(true) {
+                                    GOLD
+                                } else {
+                                    SOFT
+                                },
+                            ));
                             if variable.changed == Some(true) {
                                 ui.label(RichText::new("◆").color(GOLD));
                             }
@@ -1040,7 +980,12 @@ impl NexusDesktopApp {
 
         ui.add_space(8.0);
         panel_card(ui, SURFACE, Some(BORDER), |ui| {
-            ui.label(RichText::new("Debug Console").monospace().color(DIM).strong());
+            ui.label(
+                RichText::new("Debug Console")
+                    .monospace()
+                    .color(DIM)
+                    .strong(),
+            );
             ui.add_space(6.0);
             for line in &session.console_lines {
                 let color = match line.r#type.as_str() {
@@ -1067,7 +1012,11 @@ impl NexusDesktopApp {
                 .rounding(Rounding::same(8.0))
                 .inner_margin(Margin::symmetric(10.0, 8.0))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("› Evaluate expression…").monospace().color(DIM));
+                    ui.label(
+                        RichText::new("› Evaluate expression…")
+                            .monospace()
+                            .color(DIM),
+                    );
                 });
         });
     }
@@ -1083,7 +1032,12 @@ impl NexusDesktopApp {
 
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Coverage Heatmap").monospace().color(DIM).strong());
+                ui.label(
+                    RichText::new("Coverage Heatmap")
+                        .monospace()
+                        .color(DIM)
+                        .strong(),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new("■ n/a").color(DIM));
                     ui.label(RichText::new("■ uncovered").color(ROSE));
@@ -1099,12 +1053,18 @@ impl NexusDesktopApp {
 
         ui.add_space(8.0);
         panel_card(ui, tint(VIOLET, 0.08), Some(tint(VIOLET, 0.20)), |ui| {
-            ui.label(RichText::new("✦ AI Coverage Analysis").color(VIOLET).strong());
+            ui.label(
+                RichText::new("✦ AI Coverage Analysis")
+                    .color(VIOLET)
+                    .strong(),
+            );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Branch coverage is still the weakest area. The next candidate tests are:")
-                    .monospace()
-                    .color(SOFT),
+                RichText::new(
+                    "Branch coverage is still the weakest area. The next candidate tests are:",
+                )
+                .monospace()
+                .color(SOFT),
             );
             ui.add_space(8.0);
             for item in &coverage.analysis {
@@ -1182,10 +1142,10 @@ impl NexusDesktopApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui.add(chip_button("⚡ Apply Fix", CYAN)).clicked() {
-                        self.spawn_action("apply-fix");
+                        self.dispatch_action("apply-fix");
                     }
                     if ui.add(chip_button("▶ Apply & Re-test", LIME)).clicked() {
-                        self.spawn_action("run-all-tests");
+                        self.dispatch_action("run-all-tests");
                     }
                 });
             }
@@ -1209,7 +1169,12 @@ impl NexusDesktopApp {
 
         ui.add_space(8.0);
         panel_card(ui, CARD, Some(BORDER), |ui| {
-            ui.label(RichText::new("Test Results").monospace().color(DIM).strong());
+            ui.label(
+                RichText::new("Test Results")
+                    .monospace()
+                    .color(DIM)
+                    .strong(),
+            );
             ui.add_space(8.0);
             ui.columns(4, |columns| {
                 summary_metric(
@@ -1241,11 +1206,21 @@ impl NexusDesktopApp {
 
         ui.add_space(8.0);
         panel_card(ui, CARD, Some(BORDER), |ui| {
-            ui.label(RichText::new("Deploy Preview").monospace().color(DIM).strong());
+            ui.label(
+                RichText::new("Deploy Preview")
+                    .monospace()
+                    .color(DIM)
+                    .strong(),
+            );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("▲").color(BLUE));
-                ui.label(RichText::new(&detail.pipeline.deploy_url).monospace().underline().color(BLUE));
+                ui.label(
+                    RichText::new(&detail.pipeline.deploy_url)
+                        .monospace()
+                        .underline()
+                        .color(BLUE),
+                );
             });
             ui.label(
                 RichText::new(format!(
@@ -1260,21 +1235,9 @@ impl NexusDesktopApp {
 
 impl eframe::App for NexusDesktopApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.poll_messages();
-
-        if self.dashboard.is_none()
-            && !self.request_in_flight
-            && self.last_bootstrap_attempt.elapsed() > Duration::from_secs(1)
-        {
-            self.spawn_fetch();
-        }
-
         ctx.request_repaint_after(Duration::from_millis(250));
 
-        let Some(state) = self.dashboard.clone() else {
-            self.show_loading(ctx);
-            return;
-        };
+        let state = self.dashboard.clone();
 
         self.show_top_bar(ctx, &state);
         self.show_error_banner(ctx);
@@ -1337,7 +1300,10 @@ fn infer_action_from_prompt(input: &str) -> Option<&'static str> {
     let normalized = input.to_lowercase();
     if normalized.contains("调试") || normalized.contains("debug") {
         Some("start-debug")
-    } else if normalized.contains("覆盖") || normalized.contains("coverage") || normalized.contains("测试") {
+    } else if normalized.contains("覆盖")
+        || normalized.contains("coverage")
+        || normalized.contains("测试")
+    {
         Some("generate-tests")
     } else if normalized.contains("修复") || normalized.contains("fix") {
         Some("apply-fix")
@@ -1413,7 +1379,14 @@ fn draw_connection(
 
     painter.add(egui::Shape::line(
         points.clone(),
-        Stroke::new(if connection.state == "active" { 2.0 } else { 1.5 }, color),
+        Stroke::new(
+            if connection.state == "active" {
+                2.0
+            } else {
+                1.5
+            },
+            color,
+        ),
     ));
 
     if connection.state == "active" {
@@ -1432,12 +1405,19 @@ fn draw_task_card(painter: &egui::Painter, rect: Rect, task: &DashboardTask, sel
     painter.rect_stroke(
         rect,
         Rounding::same(14.0),
-        Stroke::new(if selected { 1.4 } else { 1.0 }, if selected { status_color } else { BORDER }),
+        Stroke::new(
+            if selected { 1.4 } else { 1.0 },
+            if selected { status_color } else { BORDER },
+        ),
     );
     painter.rect_filled(
         Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 3.0)),
         Rounding::same(14.0),
-        if task.status == "running" { status_color } else { tint(status_color, 0.60) },
+        if task.status == "running" {
+            status_color
+        } else {
+            tint(status_color, 0.60)
+        },
     );
 
     let circle_center = pos2(rect.left() + 22.0, rect.top() + 24.0);
@@ -1459,7 +1439,10 @@ fn draw_task_card(painter: &egui::Painter, rect: Rect, task: &DashboardTask, sel
         MUTED,
     );
 
-    let badge_rect = Rect::from_min_size(pos2(rect.right() - 34.0, rect.top() + 14.0), vec2(20.0, 20.0));
+    let badge_rect = Rect::from_min_size(
+        pos2(rect.right() - 34.0, rect.top() + 14.0),
+        vec2(20.0, 20.0),
+    );
     painter.rect_filled(badge_rect, Rounding::same(6.0), tint(agent_color, 0.20));
     painter.rect_stroke(
         badge_rect,
@@ -1491,7 +1474,11 @@ fn draw_task_card(painter: &egui::Painter, rect: Rect, task: &DashboardTask, sel
             pos2(rect.left() + 12.0, cursor_y),
             vec2(rect.width() - 24.0, 24.0),
         );
-        painter.rect_filled(snapshot_rect, Rounding::same(6.0), tint(if snapshot.fail > 0 { ROSE } else { LIME }, 0.10));
+        painter.rect_filled(
+            snapshot_rect,
+            Rounding::same(6.0),
+            tint(if snapshot.fail > 0 { ROSE } else { LIME }, 0.10),
+        );
         painter.text(
             pos2(snapshot_rect.left() + 8.0, snapshot_rect.top() + 6.0),
             Align2::LEFT_TOP,
@@ -1550,7 +1537,10 @@ fn draw_task_card(painter: &egui::Painter, rect: Rect, task: &DashboardTask, sel
             .or(task.target_progress)
             .unwrap_or(if task.status == "done" { 100 } else { 0 }) as f32
             / 100.0;
-        let track = Rect::from_min_size(pos2(rect.left(), rect.bottom() - 4.0), vec2(rect.width(), 4.0));
+        let track = Rect::from_min_size(
+            pos2(rect.left(), rect.bottom() - 4.0),
+            vec2(rect.width(), 4.0),
+        );
         painter.rect_filled(track, Rounding::same(3.0), tint(status_color, 0.12));
         painter.rect_filled(
             Rect::from_min_size(track.min, vec2(track.width() * progress, track.height())),
@@ -1606,7 +1596,12 @@ fn cubic_bezier_points(start: Pos2, c1: Pos2, c2: Pos2, end: Pos2, segments: usi
         .collect()
 }
 
-fn panel_card(ui: &mut Ui, fill: Color32, border: Option<Color32>, add_contents: impl FnOnce(&mut Ui)) {
+fn panel_card(
+    ui: &mut Ui,
+    fill: Color32,
+    border: Option<Color32>,
+    add_contents: impl FnOnce(&mut Ui),
+) {
     Frame::none()
         .fill(fill)
         .stroke(Stroke::new(1.0, border.unwrap_or(BORDER)))
@@ -1641,7 +1636,11 @@ fn badge_rect(ui: &mut Ui, size: Vec2) -> Rect {
 fn ring(ui: &mut Ui, value: u16, color: Color32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let painter = ui.painter();
-    painter.circle_stroke(rect.center(), size * 0.45, Stroke::new(2.4, tint(color, 0.15)));
+    painter.circle_stroke(
+        rect.center(),
+        size * 0.45,
+        Stroke::new(2.4, tint(color, 0.15)),
+    );
     painter.circle_stroke(rect.center(), size * 0.45, Stroke::new(2.8, color));
     painter.text(
         rect.center(),
@@ -1652,7 +1651,13 @@ fn ring(ui: &mut Ui, value: u16, color: Color32, size: f32) {
     );
 }
 
-fn tab_button(ui: &mut Ui, active_tab: &mut DetailTab, tab: DetailTab, label: &str, color: Color32) {
+fn tab_button(
+    ui: &mut Ui,
+    active_tab: &mut DetailTab,
+    tab: DetailTab,
+    label: &str,
+    color: Color32,
+) {
     let selected = *active_tab == tab;
     let response = ui.add(
         Button::new(
@@ -1685,7 +1690,13 @@ fn coverage_file(ui: &mut Ui, file: &CoverageFile) {
     ui.label(
         RichText::new(format!("{}%", file.cov))
             .strong()
-            .color(if file.cov > 80 { LIME } else if file.cov > 50 { ORANGE } else { ROSE }),
+            .color(if file.cov > 80 {
+                LIME
+            } else if file.cov > 50 {
+                ORANGE
+            } else {
+                ROSE
+            }),
     );
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
@@ -1700,12 +1711,20 @@ fn coverage_file(ui: &mut Ui, file: &CoverageFile) {
         }
     });
     if let Some(uncov) = &file.uncov {
-        ui.label(RichText::new(format!("Uncovered: {uncov}")).monospace().color(ROSE));
+        ui.label(
+            RichText::new(format!("Uncovered: {uncov}"))
+                .monospace()
+                .color(ROSE),
+        );
     }
 }
 
 fn coverage_analysis_item(ui: &mut Ui, item: &CoverageAnalysisItem, app: &mut NexusDesktopApp) {
-    let color = if item.priority == "high" { ROSE } else { ORANGE };
+    let color = if item.priority == "high" {
+        ROSE
+    } else {
+        ORANGE
+    };
     panel_card(ui, tint(color, 0.08), Some(tint(color, 0.16)), |ui| {
         ui.horizontal(|ui| {
             chip(ui, &item.priority, color);
@@ -1713,7 +1732,7 @@ fn coverage_analysis_item(ui: &mut Ui, item: &CoverageAnalysisItem, app: &mut Ne
             ui.label(RichText::new(&item.desc).monospace().color(MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add(chip_button("⚡ Gen Test", CYAN)).clicked() {
-                    app.spawn_action("generate-tests");
+                    app.dispatch_action("generate-tests");
                 }
             });
         });

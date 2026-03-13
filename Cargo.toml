@@ -1,3 +1,8 @@
 [workspace]
-members = ["apps/desktop", "apps/locald", "packages/dashboard-contracts"]
+members = [
+    "apps/desktop",
+    "apps/locald",
+    "packages/dashboard-contracts",
+    "packages/dashboard-runtime",
+]
 resolver = "2"

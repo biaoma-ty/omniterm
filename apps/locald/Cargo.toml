@@ -8,6 +8,7 @@ repository = "https://github.com/biaoma-ty/omniterm"
 [dependencies]
 axum = "0.8"
 dashboard-contracts = { path = "../../packages/dashboard-contracts" }
+dashboard-runtime = { path = "../../packages/dashboard-runtime" }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors"] }
