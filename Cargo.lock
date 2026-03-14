@@ -2406,6 +2406,7 @@ dependencies = [
  "dashboard-contracts",
  "dashboard-runtime",
  "serde",
+ "serde_json",
  "tokio",
  "tower-http",
  "tracing",
