@@ -225,6 +225,92 @@ pub struct PipelineSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceRepository {
+    pub name: String,
+    pub root: String,
+    pub remote: String,
+    pub current_branch: String,
+    pub version: String,
+    pub next_version: String,
+    pub dirty_files: u16,
+    pub staged_files: u16,
+    pub ahead: u16,
+    pub behind: u16,
+    pub last_sync: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceBranch {
+    pub name: String,
+    pub status: String,
+    pub tip: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub upstream: Option<String>,
+    pub ahead: u16,
+    pub behind: u16,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceIssue {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub priority: String,
+    pub assignees: Vec<String>,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspacePullRequest {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub branch: String,
+    pub reviewers: Vec<String>,
+    pub checks_passed: u16,
+    pub checks_total: u16,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceMilestone {
+    pub name: String,
+    pub status: String,
+    pub progress: u16,
+    pub eta: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceCommit {
+    pub sha: String,
+    pub short_sha: String,
+    pub author: String,
+    pub relative_time: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOpsState {
+    pub repository: WorkspaceRepository,
+    pub branches: Vec<WorkspaceBranch>,
+    pub issues: Vec<WorkspaceIssue>,
+    pub pull_requests: Vec<WorkspacePullRequest>,
+    pub milestones: Vec<WorkspaceMilestone>,
+    pub recent_commits: Vec<WorkspaceCommit>,
+    pub git_connected: bool,
+    pub github_connected: bool,
+    pub source_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DetailPanelState {
     pub title: String,
     pub branch: String,
@@ -241,6 +327,7 @@ pub struct DetailPanelState {
     pub reviewer: String,
     pub reviews: Vec<ReviewItem>,
     pub pipeline: PipelineSummary,
+    pub workspace: WorkspaceOpsState,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

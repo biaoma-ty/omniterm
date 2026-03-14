@@ -1,10 +1,12 @@
 mod actions;
 mod seed;
+mod workspace;
 
 use dashboard_contracts::DashboardState;
 
 pub use actions::{reduce_dashboard_state, DashboardAction};
 pub use seed::{create_dashboard_state, refresh_derived_state};
+pub use workspace::{hydrate_dashboard_state, run_local_checks};
 
 #[derive(Debug, Clone)]
 pub struct RuntimeStore {
