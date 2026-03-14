@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 use dashboard_contracts::{
     CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary, DashboardConnection,
     DashboardState, DashboardTask, DashboardTest, DebugSession, DetailPanelState, PipelineStep,
-    ReviewItem, TaskLiveMetric, TaskTestSnapshot, TestCodeLine,
+    ReviewItem, TaskLiveMetric, TaskTestSnapshot, TestCodeLine, WorkspaceBranch, WorkspaceIssue,
+    WorkspaceMilestone, WorkspacePullRequest,
 };
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, CentralPanel, Color32, Context, FontFamily, FontId,
     Frame, Id, Layout, Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, SidePanel,
-    Stroke, TextEdit, TopBottomPanel, Ui, Vec2,
+    Stroke, TextEdit, TopBottomPanel, Ui, Vec2, ViewportCommand,
 };
 
 use dashboard_runtime::{DashboardAction, RuntimeStore};
@@ -40,7 +41,13 @@ pub fn launch() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1560.0, 960.0])
-            .with_min_inner_size([1280.0, 780.0]),
+            .with_min_inner_size([1280.0, 780.0])
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false)
+            .with_titlebar_buttons_shown(false),
         ..Default::default()
     };
 
@@ -58,6 +65,7 @@ enum DetailTab {
     Debug,
     Coverage,
     Review,
+    Workspace,
     CiCd,
 }
 
@@ -103,13 +111,21 @@ impl NexusDesktopApp {
 
         let action_name = action;
         let dashboard = self.runtime.dispatch(action);
-        if matches!(
+        if matches!(action_name, DashboardAction::StartDebug) {
+            self.selected_id = Some("cards".into());
+            self.active_tab = DetailTab::Debug;
+        } else if matches!(
             action_name,
-            DashboardAction::StartDebug
-                | DashboardAction::GenerateTests
-                | DashboardAction::ApplyFix
+            DashboardAction::GenerateTests | DashboardAction::ApplyFix
         ) {
             self.selected_id = Some("cards".into());
+        }
+        if matches!(
+            action_name,
+            DashboardAction::SyncWorkspace | DashboardAction::RequestReview
+        ) {
+            self.selected_id = Some("cards".into());
+            self.active_tab = DetailTab::Workspace;
         }
         self.error = None;
         self.apply_dashboard(dashboard);
@@ -159,17 +175,20 @@ impl NexusDesktopApp {
     }
 
     fn show_top_bar(&mut self, ctx: &Context, state: &DashboardState) {
+        let is_maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+
         TopBottomPanel::top("desktop_title_bar")
-            .exact_height(52.0)
+            .exact_height(60.0)
             .frame(
                 Frame::none()
                     .fill(SURFACE)
+                    .stroke(Stroke::new(1.0, BORDER))
                     .inner_margin(Margin::symmetric(14.0, 10.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    traffic_lights(ui);
-                    ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    window_controls(ui, ctx, is_maximized);
+                    ui.add_space(14.0);
 
                     let logo_rect = badge_rect(ui, vec2(24.0, 24.0));
                     ui.painter()
@@ -190,8 +209,9 @@ impl NexusDesktopApp {
                     );
                     chip(ui, &state.badge_label, CYAN);
 
-                    ui.add_space(20.0);
-                    panel_card(ui, CARD, Some(BORDER), |ui| {
+                    ui.add_space(16.0);
+                    let summary_rect = panel_card(ui, CARD, Some(BORDER), |ui| {
+                        ui.set_min_width(470.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("{} done", state.summary.done)).color(CYAN),
@@ -203,7 +223,7 @@ impl NexusDesktopApp {
                             ui.label(RichText::new("·").color(DIM));
                             ui.label(
                                 RichText::new(format!(
-                                    "{}/{} tests",
+                                    "{}/{} checks",
                                     state.summary.passed, state.summary.total
                                 ))
                                 .color(LIME),
@@ -217,12 +237,31 @@ impl NexusDesktopApp {
                                 .color(if state.summary.failed > 0 { ROSE } else { LIME }),
                             );
                             ui.label(
-                                RichText::new(format!("cov {}%", state.summary.coverage))
-                                    .color(ORANGE),
+                                RichText::new(if state.detail.coverage.files.is_empty() {
+                                    "cov n/a".into()
+                                } else {
+                                    format!("cov {}%", state.summary.coverage)
+                                })
+                                .color(ORANGE),
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new("drag").monospace().color(DIM));
+                            });
                         });
                     });
+                    let drag_response = ui.interact(
+                        summary_rect,
+                        Id::new("desktop_window_drag"),
+                        Sense::click_and_drag(),
+                    );
+                    if drag_response.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if drag_response.double_clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+                    }
 
+                    ui.add_space(12.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(format_elapsed(self.elapsed_seconds()))
@@ -230,6 +269,8 @@ impl NexusDesktopApp {
                                 .color(DIM),
                         );
                         ui.label(RichText::new(&state.spend_label).monospace().color(MUTED));
+                        chip(ui, &state.model_label, VIOLET);
+                        chip(ui, &state.environment_label, BLUE);
                     });
                 });
             });
@@ -280,9 +321,7 @@ impl NexusDesktopApp {
                             let response = ui.add_sized(
                                 [ui.available_width() - 8.0, 24.0],
                                 TextEdit::singleline(&mut self.input_text)
-                                    .hint_text(
-                                        "“给这个组件加测试” · “调试第24行” · “覆盖率提到90%”",
-                                    )
+                                    .hint_text("“刷新仓库状态” · “运行本地检查” · “查看 PR 状态”")
                                     .font(FontId::monospace(13.0))
                                     .text_color(TEXT)
                                     .desired_width(f32::INFINITY),
@@ -434,6 +473,7 @@ impl NexusDesktopApp {
                         DetailTab::Debug => self.show_debug_tab(ui, detail),
                         DetailTab::Coverage => self.show_coverage_tab(ui, &detail.coverage),
                         DetailTab::Review => self.show_review_tab(ui, detail, open_reviews),
+                        DetailTab::Workspace => self.show_workspace_tab(ui, detail),
                         DetailTab::CiCd => self.show_cicd_tab(ui, detail),
                     });
 
@@ -442,18 +482,34 @@ impl NexusDesktopApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!("Tests: {passing_tests}/{}", detail.tests.len()))
+                        RichText::new(format!("Checks: {passing_tests}/{}", detail.tests.len()))
                             .monospace()
                             .color(DIM),
                     );
                     ui.label(
-                        RichText::new(format!("Cov: {}%", detail.coverage.lines))
-                            .monospace()
-                            .color(ORANGE),
+                        RichText::new(if detail.coverage.files.is_empty() {
+                            "Cov: n/a".into()
+                        } else {
+                            format!("Cov: {}%", detail.coverage.lines)
+                        })
+                        .monospace()
+                        .color(ORANGE),
                     );
-                    ui.label(RichText::new("Tokens: 2.4k").monospace().color(VIOLET));
+                    ui.label(
+                        RichText::new(&detail.workspace.source_label)
+                            .monospace()
+                            .color(VIOLET),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Frontend · Opus").monospace().color(DIM));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                detail.workspace.repository.name,
+                                detail.workspace.repository.remote
+                            ))
+                            .monospace()
+                            .color(DIM),
+                        );
                     });
                 });
             });
@@ -494,11 +550,12 @@ impl NexusDesktopApp {
 
     fn detail_actions(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            self.action_button(ui, "▶ Run All Tests", "run-all-tests", LIME);
-            self.action_button(ui, "⚡ Gen Tests", "generate-tests", CYAN);
-            self.action_button(ui, "⊙ Debug Failed", "start-debug", ROSE);
+            self.action_button(ui, "▶ Run Checks", "run-all-tests", LIME);
+            self.action_button(ui, "↺ Show Changed Paths", "generate-tests", CYAN);
+            self.action_button(ui, "⊙ Debug Status", "start-debug", ROSE);
+            self.action_button(ui, "↺ Refresh Workspace", "sync-workspace", BLUE);
+            self.action_button(ui, "◎ Refresh GitHub", "request-review", GOLD);
             self.action_button(ui, "▦ Coverage Map", "coverage-tab", ORANGE);
-            self.action_button(ui, "✦ AI Fix All", "apply-fix", VIOLET);
             self.action_button(ui, "↺ Reset", "reset", MUTED);
         });
     }
@@ -526,7 +583,7 @@ impl NexusDesktopApp {
                 ui,
                 &mut self.active_tab,
                 DetailTab::Tests,
-                &format!("◆ Tests {passing_tests}/{}", detail.tests.len()),
+                &format!("◆ Checks {passing_tests}/{}", detail.tests.len()),
                 LIME,
             );
             tab_button(ui, &mut self.active_tab, DetailTab::Debug, "⊙ Debug", ROSE);
@@ -544,7 +601,20 @@ impl NexusDesktopApp {
                 &format!("◎ Review {open_reviews}"),
                 GOLD,
             );
-            tab_button(ui, &mut self.active_tab, DetailTab::CiCd, "▶ CI/CD", BLUE);
+            tab_button(
+                ui,
+                &mut self.active_tab,
+                DetailTab::Workspace,
+                "⑂ Workspace",
+                BLUE,
+            );
+            tab_button(
+                ui,
+                &mut self.active_tab,
+                DetailTab::CiCd,
+                "▶ Pipeline",
+                BLUE,
+            );
         });
     }
 
@@ -556,12 +626,34 @@ impl NexusDesktopApp {
                         .monospace()
                         .color(CYAN),
                 );
-                chip(ui, "+35 lines", LIME);
-                chip(ui, &format!("{}% covered", detail.code_coverage), ORANGE);
+                chip(
+                    ui,
+                    &format!("+{} / -{}", detail.added_lines, detail.removed_lines),
+                    LIME,
+                );
+                chip(
+                    ui,
+                    &if detail.coverage.files.is_empty() {
+                        "coverage n/a".to_string()
+                    } else {
+                        format!("{}% covered", detail.code_coverage)
+                    },
+                    ORANGE,
+                );
             });
         });
 
         ui.add_space(8.0);
+        if detail.code_lines.is_empty() {
+            panel_card(ui, CARD, Some(BORDER), |ui| {
+                ui.label(
+                    RichText::new("No modified file is available for preview.")
+                        .monospace()
+                        .color(DIM),
+                );
+            });
+            return;
+        }
         for line in &detail.code_lines {
             self.code_line_row(
                 ui,
@@ -573,6 +665,7 @@ impl NexusDesktopApp {
     }
 
     fn code_line_row(&mut self, ui: &mut Ui, line: &CodeLine, breakpoint: bool, active_line: bool) {
+        let is_divider = line.num == 0;
         let fill = if active_line {
             tint(GOLD, 0.12)
         } else if line.added == Some(true) {
@@ -603,28 +696,38 @@ impl NexusDesktopApp {
                     ui.painter()
                         .rect_filled(coverage_rect, Rounding::same(1.0), coverage);
 
-                    let marker = if breakpoint { "●" } else { "○" };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(marker).monospace().color(if breakpoint {
-                                ROSE
-                            } else {
-                                DIM
-                            }))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE),
-                        )
-                        .clicked()
-                    {
-                        if !self.breakpoints.insert(line.num) {
-                            self.breakpoints.remove(&line.num);
+                    if is_divider {
+                        ui.add_space(24.0);
+                    } else {
+                        let marker = if breakpoint { "●" } else { "○" };
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(marker).monospace().color(if breakpoint {
+                                        ROSE
+                                    } else {
+                                        DIM
+                                    }),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .clicked()
+                        {
+                            if !self.breakpoints.insert(line.num) {
+                                self.breakpoints.remove(&line.num);
+                            }
                         }
                     }
 
                     ui.label(
-                        RichText::new(format!("{:>3}", line.num))
-                            .monospace()
-                            .color(DIM),
+                        RichText::new(if is_divider {
+                            "…".into()
+                        } else {
+                            format!("{:>3}", line.num)
+                        })
+                        .monospace()
+                        .color(DIM),
                     );
                     ui.label(
                         RichText::new(if line.added == Some(true) {
@@ -655,10 +758,19 @@ impl NexusDesktopApp {
         passing: u16,
         failed: u16,
     ) {
+        let pending = detail
+            .tests
+            .iter()
+            .filter(|test| !matches!(test.status.as_str(), "pass" | "fail"))
+            .count() as u16;
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.horizontal(|ui| {
                 for test in &detail.tests {
-                    let color = if test.status == "pass" { LIME } else { ROSE };
+                    let color = match test.status.as_str() {
+                        "pass" => LIME,
+                        "fail" => ROSE,
+                        _ => ORANGE,
+                    };
                     let rect = badge_rect(ui, vec2(18.0, 6.0));
                     ui.painter().rect_filled(rect, Rounding::same(2.0), color);
                 }
@@ -671,16 +783,24 @@ impl NexusDesktopApp {
                 ui.label(
                     RichText::new(if failed > 0 {
                         format!("{failed} failed")
+                    } else if pending > 0 {
+                        format!("{pending} pending")
                     } else {
                         "all green".into()
                     })
-                    .color(if failed > 0 { ROSE } else { LIME }),
+                    .color(if failed > 0 {
+                        ROSE
+                    } else if pending > 0 {
+                        ORANGE
+                    } else {
+                        LIME
+                    }),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(chip_button("⚡ Gen Missing", CYAN)).clicked() {
+                    if ui.add(chip_button("↺ Show Paths", CYAN)).clicked() {
                         self.dispatch_action("generate-tests");
                     }
-                    if ui.add(chip_button("▶ Run All", LIME)).clicked() {
+                    if ui.add(chip_button("▶ Run Checks", LIME)).clicked() {
                         self.dispatch_action("run-all-tests");
                     }
                 });
@@ -697,16 +817,23 @@ impl NexusDesktopApp {
             ui.add_space(8.0);
             panel_card(ui, tint(CYAN, 0.08), Some(tint(CYAN, 0.22)), |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("✦ AI Generated Tests").color(CYAN).strong());
-                    chip(ui, "4 new", CYAN);
+                    ui.label(RichText::new("Changed Paths").color(CYAN).strong());
+                    chip(ui, &format!("{}", detail.generated_tests.len()), CYAN);
                 });
                 ui.add_space(8.0);
-                for generated in &detail.generated_tests {
-                    ui.horizontal(|ui| {
-                        chip(ui, "+", CYAN);
-                        ui.label(RichText::new(generated).monospace().color(SOFT));
-                        chip(ui, "new", CYAN);
-                    });
+                if detail.generated_tests.is_empty() {
+                    ui.label(
+                        RichText::new("No modified or untracked paths detected.")
+                            .monospace()
+                            .color(DIM),
+                    );
+                } else {
+                    for generated in &detail.generated_tests {
+                        ui.horizontal(|ui| {
+                            chip(ui, "+", CYAN);
+                            ui.label(RichText::new(generated).monospace().color(SOFT));
+                        });
+                    }
                 }
             });
         }
@@ -718,6 +845,8 @@ impl NexusDesktopApp {
             LIME
         } else if test.status == "fail" {
             ROSE
+        } else if test.status == "warn" {
+            ORANGE
         } else {
             DIM
         };
@@ -739,8 +868,10 @@ impl NexusDesktopApp {
                                 "✓"
                             } else if test.status == "fail" {
                                 "✗"
+                            } else if test.status == "warn" {
+                                "⚠"
                             } else {
-                                "·"
+                                "◌"
                             })
                             .color(status_color)
                             .strong(),
@@ -750,18 +881,10 @@ impl NexusDesktopApp {
                             ui.label(RichText::new(duration).monospace().color(DIM));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if test.status == "fail"
-                                && ui.add(chip_button("⚡ AI Fix", CYAN)).clicked()
-                            {
-                                self.dispatch_action("apply-fix");
+                            if ui.add(chip_button("↺ Refresh", CYAN)).clicked() {
+                                self.dispatch_action("sync-workspace");
                             }
-                            if test.status == "fail"
-                                && ui.add(chip_button("⊙ Debug", ROSE)).clicked()
-                            {
-                                self.active_tab = DetailTab::Debug;
-                                self.dispatch_action("start-debug");
-                            }
-                            if ui.add(chip_button("▶ Run", VIOLET)).clicked() {
+                            if ui.add(chip_button("▶ Re-run", VIOLET)).clicked() {
                                 self.dispatch_action("run-all-tests");
                             }
                         });
@@ -795,29 +918,15 @@ impl NexusDesktopApp {
 
                     if let Some(analysis) = &test.ai_analysis {
                         panel_card(ui, tint(VIOLET, 0.08), Some(tint(VIOLET, 0.20)), |ui| {
-                            ui.label(
-                                RichText::new("✦ AI Root Cause Analysis")
-                                    .color(VIOLET)
-                                    .strong(),
-                            );
+                            ui.label(RichText::new("Check Summary").color(VIOLET).strong());
                             ui.add_space(4.0);
                             ui.label(RichText::new(analysis).monospace().color(SOFT));
                             if let Some(fix) = &test.fix {
                                 ui.add_space(8.0);
                                 panel_card(ui, tint(CYAN, 0.08), Some(tint(CYAN, 0.20)), |ui| {
-                                    ui.label(RichText::new("Suggested Fix").color(CYAN).strong());
+                                    ui.label(RichText::new("Notes").color(CYAN).strong());
                                     ui.add_space(4.0);
                                     ui.label(RichText::new(fix).monospace().color(CYAN));
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(chip_button("⚡ Apply Fix & Re-run", CYAN))
-                                            .clicked()
-                                        {
-                                            self.dispatch_action("apply-fix");
-                                        }
-                                        ui.add(chip_button("◎ Review Diff First", MUTED));
-                                    });
                                 });
                             }
                         });
@@ -902,17 +1011,19 @@ impl NexusDesktopApp {
                     ui.add_space(20.0);
                     ui.label(RichText::new("⊙").size(26.0).color(ROSE));
                     ui.label(
-                        RichText::new("No active debug session")
+                        RichText::new("No debugger integration configured")
                             .strong()
                             .color(TEXT),
                     );
                     ui.label(
-                        RichText::new("Click Debug on a failed test or run the debug action.")
+                        RichText::new(
+                            "This repository currently exposes git and check state, but no interactive debugger adapter.",
+                        )
                             .color(DIM),
                     );
                     ui.add_space(8.0);
-                    if ui.add(chip_button("⊙ Debug Failed Test", ROSE)).clicked() {
-                        self.dispatch_action("start-debug");
+                    if ui.add(chip_button("↺ Refresh Workspace", CYAN)).clicked() {
+                        self.dispatch_action("sync-workspace");
                     }
                 });
             });
@@ -1022,6 +1133,25 @@ impl NexusDesktopApp {
     }
 
     fn show_coverage_tab(&mut self, ui: &mut Ui, coverage: &CoverageSummary) {
+        if coverage.files.is_empty() {
+            panel_card(ui, CARD, Some(BORDER), |ui| {
+                ui.label(RichText::new("Coverage").monospace().color(DIM).strong());
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        coverage
+                            .analysis
+                            .first()
+                            .map(|item| item.desc.as_str())
+                            .unwrap_or("No coverage data available."),
+                    )
+                    .monospace()
+                    .color(SOFT),
+                );
+            });
+            return;
+        }
+
         ui.columns(4, |columns| {
             coverage_stat(&mut columns[0], "Statements", coverage.statements, LIME);
             coverage_stat(&mut columns[1], "Branches", coverage.branches, ORANGE);
@@ -1053,20 +1183,8 @@ impl NexusDesktopApp {
 
         ui.add_space(8.0);
         panel_card(ui, tint(VIOLET, 0.08), Some(tint(VIOLET, 0.20)), |ui| {
-            ui.label(
-                RichText::new("✦ AI Coverage Analysis")
-                    .color(VIOLET)
-                    .strong(),
-            );
+            ui.label(RichText::new("Coverage Notes").color(VIOLET).strong());
             ui.add_space(6.0);
-            ui.label(
-                RichText::new(
-                    "Branch coverage is still the weakest area. The next candidate tests are:",
-                )
-                .monospace()
-                .color(SOFT),
-            );
-            ui.add_space(8.0);
             for item in &coverage.analysis {
                 coverage_analysis_item(ui, item, self);
             }
@@ -1078,8 +1196,12 @@ impl NexusDesktopApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("◎").size(18.0).color(GOLD));
                 ui.label(
-                    RichText::new(if open_reviews > 0 {
-                        "Changes Requested"
+                    RichText::new(if !detail.workspace.github_connected {
+                        "GitHub Unavailable"
+                    } else if open_reviews > 0 {
+                        "Review Action Needed"
+                    } else if detail.reviews.is_empty() {
+                        "No Active Review"
                     } else {
                         "Review Clean"
                     })
@@ -1090,15 +1212,32 @@ impl NexusDesktopApp {
             });
             ui.add_space(4.0);
             ui.label(
-                RichText::new(if open_reviews > 0 {
-                    format!("Component structure is good. {open_reviews} actionable issue(s) remain in this lane.")
+                RichText::new(if !detail.workspace.github_connected {
+                    "gh CLI is unavailable or not authenticated for this repository.".into()
+                } else if detail.reviews.is_empty() {
+                    "No open pull request or review item was found for the current workspace."
+                        .into()
+                } else if open_reviews > 0 {
+                    format!("{open_reviews} review item(s) still require follow-up.")
                 } else {
-                    "Critical review comments are resolved. Only non-blocking polish suggestions remain.".into()
+                    "Open review items are resolved or informational only.".into()
                 })
                 .monospace()
                 .color(SOFT),
             );
         });
+
+        if detail.reviews.is_empty() {
+            ui.add_space(8.0);
+            panel_card(ui, CARD, Some(BORDER), |ui| {
+                ui.label(
+                    RichText::new("No review items to display.")
+                        .monospace()
+                        .color(DIM),
+                );
+            });
+            return;
+        }
 
         ui.add_space(8.0);
         for review in &detail.reviews {
@@ -1128,9 +1267,13 @@ impl NexusDesktopApp {
                     tone,
                 );
                 ui.label(
-                    RichText::new(format!("{}:{}", review.file, review.line))
-                        .monospace()
-                        .color(SOFT),
+                    RichText::new(if review.line == 0 {
+                        review.file.clone()
+                    } else {
+                        format!("{}:{}", review.file, review.line)
+                    })
+                    .monospace()
+                    .color(SOFT),
                 );
             });
             ui.add_space(6.0);
@@ -1141,10 +1284,328 @@ impl NexusDesktopApp {
             if review.resolved != Some(true) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add(chip_button("⚡ Apply Fix", CYAN)).clicked() {
-                        self.dispatch_action("apply-fix");
+                    if ui.add(chip_button("◎ Refresh GitHub", CYAN)).clicked() {
+                        self.dispatch_action("request-review");
                     }
-                    if ui.add(chip_button("▶ Apply & Re-test", LIME)).clicked() {
+                    if ui.add(chip_button("▶ Run Checks", LIME)).clicked() {
+                        self.dispatch_action("run-all-tests");
+                    }
+                });
+            }
+        });
+    }
+
+    fn show_workspace_tab(&mut self, ui: &mut Ui, detail: &DetailPanelState) {
+        let repo = &detail.workspace.repository;
+        let blocked_issues = detail
+            .workspace
+            .issues
+            .iter()
+            .filter(|issue| issue.status == "blocked")
+            .count();
+        let ready_prs = detail
+            .workspace
+            .pull_requests
+            .iter()
+            .filter(|pr| matches!(pr.status.as_str(), "review" | "approved"))
+            .count();
+
+        panel_card(ui, tint(BLUE, 0.08), Some(tint(BLUE, 0.20)), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⑂").size(18.0).color(BLUE));
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&repo.name).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!("{} · {}", repo.remote, repo.root))
+                            .monospace()
+                            .color(MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(chip_button("◎ Refresh GitHub", BLUE)).clicked() {
+                        self.dispatch_action("request-review");
+                    }
+                    if ui.add(chip_button("↺ Refresh Git", CYAN)).clicked() {
+                        self.dispatch_action("sync-workspace");
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                chip(ui, &detail.workspace.source_label, BLUE);
+                chip(
+                    ui,
+                    if detail.workspace.git_connected {
+                        "git live"
+                    } else {
+                        "git unavailable"
+                    },
+                    if detail.workspace.git_connected {
+                        LIME
+                    } else {
+                        ROSE
+                    },
+                );
+                chip(
+                    ui,
+                    if detail.workspace.github_connected {
+                        "gh live"
+                    } else {
+                        "gh unavailable"
+                    },
+                    if detail.workspace.github_connected {
+                        LIME
+                    } else {
+                        ORANGE
+                    },
+                );
+                chip(ui, &format!("branch {}", repo.current_branch), ORANGE);
+                chip(
+                    ui,
+                    &format!("version {} → {}", repo.version, repo.next_version),
+                    VIOLET,
+                );
+                chip(ui, &format!("dirty {}", repo.dirty_files), ROSE);
+                chip(ui, &format!("staged {}", repo.staged_files), LIME);
+                chip(ui, &format!("ahead {}", repo.ahead), CYAN);
+                chip(ui, &format!("behind {}", repo.behind), GOLD);
+                chip(ui, &format!("last sync {}", repo.last_sync), MUTED);
+            });
+            ui.add_space(10.0);
+            ui.columns(4, |columns| {
+                summary_metric(
+                    &mut columns[0],
+                    "Branches",
+                    &detail.workspace.branches.len().to_string(),
+                    CYAN,
+                );
+                summary_metric(
+                    &mut columns[1],
+                    "Blocked",
+                    &blocked_issues.to_string(),
+                    if blocked_issues > 0 { ROSE } else { LIME },
+                );
+                summary_metric(&mut columns[2], "PR Ready", &ready_prs.to_string(), BLUE);
+                summary_metric(
+                    &mut columns[3],
+                    "Milestones",
+                    &detail.workspace.milestones.len().to_string(),
+                    ORANGE,
+                );
+            });
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Milestones").monospace().strong().color(DIM));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(chip_button("▶ Run Checks", LIME)).clicked() {
+                        self.dispatch_action("run-all-tests");
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            for milestone in &detail.workspace.milestones {
+                workspace_milestone_row(ui, milestone);
+                ui.add_space(6.0);
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.label(RichText::new("Branches").monospace().strong().color(DIM));
+            ui.add_space(8.0);
+            for branch in &detail.workspace.branches {
+                self.workspace_branch_row(ui, branch);
+                ui.add_space(6.0);
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.label(RichText::new("Issue Queue").monospace().strong().color(DIM));
+            ui.add_space(8.0);
+            if detail.workspace.issues.is_empty() {
+                ui.label(
+                    RichText::new("No open issues found via gh.")
+                        .monospace()
+                        .color(DIM),
+                );
+            } else {
+                for issue in &detail.workspace.issues {
+                    self.workspace_issue_row(ui, issue);
+                    ui.add_space(6.0);
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.label(RichText::new("PR Stack").monospace().strong().color(DIM));
+            ui.add_space(8.0);
+            if detail.workspace.pull_requests.is_empty() {
+                ui.label(
+                    RichText::new("No open pull requests found via gh.")
+                        .monospace()
+                        .color(DIM),
+                );
+            } else {
+                for pr in &detail.workspace.pull_requests {
+                    self.workspace_pr_row(ui, pr);
+                    ui.add_space(6.0);
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.label(
+                RichText::new("Recent Commits")
+                    .monospace()
+                    .strong()
+                    .color(DIM),
+            );
+            ui.add_space(8.0);
+            if detail.workspace.recent_commits.is_empty() {
+                ui.label(
+                    RichText::new("No recent commits available.")
+                        .monospace()
+                        .color(DIM),
+                );
+            } else {
+                for commit in &detail.workspace.recent_commits {
+                    panel_card(ui, tint(CYAN, 0.03), Some(BORDER), |ui| {
+                        ui.horizontal(|ui| {
+                            chip(ui, &commit.short_sha, CYAN);
+                            ui.label(RichText::new(&commit.summary).monospace().color(SOFT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {}",
+                                        commit.author, commit.relative_time
+                                    ))
+                                    .monospace()
+                                    .color(DIM),
+                                );
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+        });
+    }
+
+    fn workspace_branch_row(&mut self, ui: &mut Ui, branch: &WorkspaceBranch) {
+        let tone = workspace_status_color(&branch.status);
+        panel_card(ui, tint(tone, 0.06), Some(tint(tone, 0.18)), |ui| {
+            ui.horizontal(|ui| {
+                chip(
+                    ui,
+                    if branch.current {
+                        "current"
+                    } else {
+                        &branch.status
+                    },
+                    if branch.current { CYAN } else { tone },
+                );
+                ui.label(RichText::new(&branch.name).monospace().color(SOFT));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("ahead {} / behind {}", branch.ahead, branch.behind))
+                            .monospace()
+                            .color(DIM),
+                    );
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if let Some(upstream) = &branch.upstream {
+                    chip(ui, &format!("upstream {}", upstream), ORANGE);
+                } else {
+                    chip(ui, "no upstream", MUTED);
+                }
+                chip(ui, &format!("tip {}", branch.tip), BLUE);
+            });
+        });
+    }
+
+    fn workspace_issue_row(&mut self, ui: &mut Ui, issue: &WorkspaceIssue) {
+        let tone = workspace_status_color(&issue.status);
+        panel_card(ui, tint(tone, 0.05), Some(BORDER), |ui| {
+            ui.horizontal(|ui| {
+                chip(ui, &issue.priority, priority_color(&issue.priority));
+                chip(ui, &issue.status, tone);
+                ui.label(
+                    RichText::new(format!("{} {}", issue.id, issue.title))
+                        .monospace()
+                        .color(SOFT),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if issue.assignees.is_empty() {
+                    chip(ui, "unassigned", MUTED);
+                } else {
+                    chip(
+                        ui,
+                        &format!("assignees {}", issue.assignees.join(", ")),
+                        MUTED,
+                    );
+                }
+                for label in issue.labels.iter().take(3) {
+                    chip(ui, label, BLUE);
+                }
+            });
+            if matches!(issue.status.as_str(), "blocked" | "in_progress") {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if issue.status == "blocked"
+                        && ui.add(chip_button("↺ Sync Context", CYAN)).clicked()
+                    {
+                        self.dispatch_action("sync-workspace");
+                    }
+                });
+            }
+        });
+    }
+
+    fn workspace_pr_row(&mut self, ui: &mut Ui, pr: &WorkspacePullRequest) {
+        let tone = workspace_status_color(&pr.status);
+        panel_card(ui, tint(tone, 0.05), Some(tint(tone, 0.18)), |ui| {
+            ui.horizontal(|ui| {
+                chip(ui, &pr.status, tone);
+                ui.label(
+                    RichText::new(format!("{} {}", pr.id, pr.title))
+                        .monospace()
+                        .color(SOFT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&pr.updated_at).monospace().color(DIM));
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                chip(ui, &format!("branch {}", pr.branch), ORANGE);
+                chip(
+                    ui,
+                    &format!("checks {}/{}", pr.checks_passed, pr.checks_total),
+                    if pr.checks_passed == pr.checks_total {
+                        LIME
+                    } else {
+                        ROSE
+                    },
+                );
+                chip(ui, &format!("reviewers {}", pr.reviewers.join(", ")), BLUE);
+            });
+            if matches!(pr.status.as_str(), "draft" | "review") {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(chip_button("◎ Refresh GitHub", BLUE)).clicked() {
+                        self.dispatch_action("request-review");
+                    }
+                    if ui.add(chip_button("▶ Run Checks", LIME)).clicked() {
                         self.dispatch_action("run-all-tests");
                     }
                 });
@@ -1155,10 +1616,14 @@ impl NexusDesktopApp {
     fn show_cicd_tab(&mut self, ui: &mut Ui, detail: &DetailPanelState) {
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.label(
-                RichText::new(format!("Pipeline · Run #{}", detail.pipeline.run_number))
-                    .monospace()
-                    .color(DIM)
-                    .strong(),
+                RichText::new(if detail.pipeline.run_number == 0 {
+                    "Pipeline · not run yet".into()
+                } else {
+                    format!("Pipeline · Run #{}", detail.pipeline.run_number)
+                })
+                .monospace()
+                .color(DIM)
+                .strong(),
             );
             ui.add_space(8.0);
             for step in &detail.pipeline.steps {
@@ -1170,7 +1635,7 @@ impl NexusDesktopApp {
         ui.add_space(8.0);
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.label(
-                RichText::new("Test Results")
+                RichText::new("Check Results")
                     .monospace()
                     .color(DIM)
                     .strong(),
@@ -1198,7 +1663,11 @@ impl NexusDesktopApp {
                 summary_metric(
                     &mut columns[3],
                     "Coverage",
-                    &format!("{}%", detail.pipeline.totals.coverage),
+                    &if detail.coverage.files.is_empty() {
+                        "n/a".to_string()
+                    } else {
+                        format!("{}%", detail.pipeline.totals.coverage)
+                    },
                     CYAN,
                 );
             });
@@ -1207,7 +1676,7 @@ impl NexusDesktopApp {
         ui.add_space(8.0);
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.label(
-                RichText::new("Deploy Preview")
+                RichText::new("Remote / Preview")
                     .monospace()
                     .color(DIM)
                     .strong(),
@@ -1215,19 +1684,24 @@ impl NexusDesktopApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("▲").color(BLUE));
-                ui.label(
-                    RichText::new(&detail.pipeline.deploy_url)
-                        .monospace()
-                        .underline()
-                        .color(BLUE),
-                );
+                if detail.pipeline.deploy_url == "no remote" {
+                    ui.label(
+                        RichText::new("No git remote configured")
+                            .monospace()
+                            .color(DIM),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(&detail.pipeline.deploy_url)
+                            .monospace()
+                            .underline()
+                            .color(BLUE),
+                    );
+                }
             });
             ui.label(
-                RichText::new(format!(
-                    "Auto-deployed on every commit · Last: {}",
-                    detail.pipeline.deploy_age
-                ))
-                .color(DIM),
+                RichText::new(format!("Preview status · {}", detail.pipeline.deploy_age))
+                    .color(DIM),
             );
         });
     }
@@ -1250,7 +1724,12 @@ impl eframe::App for NexusDesktopApp {
             .iter()
             .filter(|test| test.status == "pass")
             .count() as u16;
-        let failed_tests = state.detail.tests.len() as u16 - passing_tests;
+        let failed_tests = state
+            .detail
+            .tests
+            .iter()
+            .filter(|test| test.status == "fail")
+            .count() as u16;
 
         SidePanel::right("desktop_detail_panel")
             .default_width(430.0)
@@ -1258,7 +1737,7 @@ impl eframe::App for NexusDesktopApp {
             .frame(Frame::none().fill(SURFACE))
             .show(ctx, |ui| {
                 if let Some(task) = selected_task.as_ref() {
-                    if task.id == "cards" {
+                    if task.id == state.selected_task_id {
                         self.show_detail_panel(ui, &state.detail, (passing_tests, failed_tests));
                     } else {
                         self.show_task_spotlight(ui, task);
@@ -1271,6 +1750,8 @@ impl eframe::App for NexusDesktopApp {
             .show(ctx, |ui| {
                 self.show_graph(ui, &state);
             });
+
+        paint_window_frame(ctx);
     }
 }
 
@@ -1300,11 +1781,30 @@ fn infer_action_from_prompt(input: &str) -> Option<&'static str> {
     let normalized = input.to_lowercase();
     if normalized.contains("调试") || normalized.contains("debug") {
         Some("start-debug")
+    } else if normalized.contains("分支")
+        || normalized.contains("branch")
+        || normalized.contains("仓库")
+        || normalized.contains("repo")
+        || normalized.contains("sync")
+    {
+        Some("sync-workspace")
+    } else if normalized.contains("pr")
+        || normalized.contains("review")
+        || normalized.contains("合并请求")
+        || normalized.contains("评审")
+    {
+        Some("request-review")
+    } else if normalized.contains("路径")
+        || normalized.contains("diff")
+        || normalized.contains("变更")
+        || normalized.contains("文件")
+    {
+        Some("generate-tests")
     } else if normalized.contains("覆盖")
         || normalized.contains("coverage")
         || normalized.contains("测试")
     {
-        Some("generate-tests")
+        Some("run-all-tests")
     } else if normalized.contains("修复") || normalized.contains("fix") {
         Some("apply-fix")
     } else if normalized.contains("重置") || normalized.contains("reset") {
@@ -1316,15 +1816,43 @@ fn infer_action_from_prompt(input: &str) -> Option<&'static str> {
     }
 }
 
-fn traffic_lights(ui: &mut Ui) {
-    for color in [
-        Color32::from_rgb(0xff, 0x5f, 0x57),
-        Color32::from_rgb(0xff, 0xbd, 0x2e),
-        Color32::from_rgb(0x28, 0xc8, 0x40),
-    ] {
-        let rect = badge_rect(ui, vec2(12.0, 12.0));
-        ui.painter().circle_filled(rect.center(), 5.5, color);
-    }
+fn window_controls(ui: &mut Ui, ctx: &Context, is_maximized: bool) {
+    let _ = panel_card(ui, CARD, Some(BORDER), |ui| {
+        ui.horizontal(|ui| {
+            if chrome_button(ui, "×", ROSE).clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            if chrome_button(ui, "−", ORANGE).clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+            if chrome_button(ui, if is_maximized { "❐" } else { "□" }, CYAN).clicked() {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(!is_maximized));
+            }
+        });
+    });
+}
+
+fn chrome_button(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
+    ui.add_sized(
+        [24.0, 24.0],
+        Button::new(RichText::new(label).monospace().size(12.0).color(color))
+            .fill(tint(color, 0.10))
+            .stroke(Stroke::new(1.0, tint(color, 0.24)))
+            .rounding(Rounding::same(7.0)),
+    )
+}
+
+fn paint_window_frame(ctx: &Context) {
+    let rect = ctx.input(|input| input.screen_rect());
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        Id::new("desktop_window_frame"),
+    ));
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        Rounding::same(14.0),
+        Stroke::new(1.0, tint(BORDER_LIT, 0.85)),
+    );
 }
 
 fn draw_canvas_background(painter: &egui::Painter, canvas_rect: Rect) {
@@ -1483,7 +2011,7 @@ fn draw_task_card(painter: &egui::Painter, rect: Rect, task: &DashboardTask, sel
             pos2(snapshot_rect.left() + 8.0, snapshot_rect.top() + 6.0),
             Align2::LEFT_TOP,
             format!(
-                "{} {} pass{} cov {}%",
+                "{} {} pass{} {}",
                 if snapshot.fail > 0 { "◆" } else { "✓" },
                 snapshot.pass,
                 if snapshot.fail > 0 {
@@ -1491,7 +2019,11 @@ fn draw_task_card(painter: &egui::Painter, rect: Rect, task: &DashboardTask, sel
                 } else {
                     String::new()
                 },
-                snapshot.cov
+                if snapshot.cov == 0 {
+                    "cov n/a".into()
+                } else {
+                    format!("cov {}%", snapshot.cov)
+                }
             ),
             FontId::monospace(10.0),
             if snapshot.fail > 0 { ROSE } else { LIME },
@@ -1601,13 +2133,15 @@ fn panel_card(
     fill: Color32,
     border: Option<Color32>,
     add_contents: impl FnOnce(&mut Ui),
-) {
+) -> Rect {
     Frame::none()
         .fill(fill)
         .stroke(Stroke::new(1.0, border.unwrap_or(BORDER)))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::same(12.0))
-        .show(ui, add_contents);
+        .show(ui, add_contents)
+        .response
+        .rect
 }
 
 fn chip(ui: &mut Ui, label: &str, color: Color32) {
@@ -1731,7 +2265,7 @@ fn coverage_analysis_item(ui: &mut Ui, item: &CoverageAnalysisItem, app: &mut Ne
             ui.label(RichText::new(&item.line).monospace().color(VIOLET));
             ui.label(RichText::new(&item.desc).monospace().color(MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(chip_button("⚡ Gen Test", CYAN)).clicked() {
+                if ui.add(chip_button("↺ Show Paths", CYAN)).clicked() {
                     app.dispatch_action("generate-tests");
                 }
             });
@@ -1742,14 +2276,18 @@ fn coverage_analysis_item(ui: &mut Ui, item: &CoverageAnalysisItem, app: &mut Ne
 fn pipeline_step(ui: &mut Ui, step: &PipelineStep) {
     let color = match step.status.as_str() {
         "pass" => LIME,
+        "fail" => ROSE,
         "warn" => ORANGE,
         "running" => VIOLET,
+        "queued" => MUTED,
         _ => DIM,
     };
     panel_card(
         ui,
         if step.status == "running" {
             tint(VIOLET, 0.08)
+        } else if step.status == "fail" {
+            tint(ROSE, 0.08)
         } else if step.status == "warn" {
             tint(ORANGE, 0.06)
         } else {
@@ -1762,8 +2300,10 @@ fn pipeline_step(ui: &mut Ui, step: &PipelineStep) {
                     ui,
                     match step.status.as_str() {
                         "pass" => "✓",
+                        "fail" => "✗",
                         "warn" => "⚠",
                         "running" => "◌",
+                        "queued" => "…",
                         _ => "·",
                     },
                     color,
@@ -1791,7 +2331,32 @@ fn summary_metric(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     });
 }
 
+fn workspace_milestone_row(ui: &mut Ui, milestone: &WorkspaceMilestone) {
+    let tone = workspace_status_color(&milestone.status);
+    panel_card(ui, tint(tone, 0.05), Some(tint(tone, 0.16)), |ui| {
+        ui.horizontal(|ui| {
+            chip(ui, &milestone.status, tone);
+            ui.label(RichText::new(&milestone.name).monospace().color(SOFT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(&milestone.eta).monospace().color(DIM));
+            });
+        });
+        ui.add_space(8.0);
+        ui.add(
+            egui::ProgressBar::new(milestone.progress as f32 / 100.0)
+                .fill(tone)
+                .desired_width(ui.available_width())
+                .text(format!("{}%", milestone.progress)),
+        );
+    });
+}
+
 fn test_snapshot(ui: &mut Ui, snapshot: &TaskTestSnapshot) {
+    let coverage_label = if snapshot.cov == 0 {
+        "cov n/a".into()
+    } else {
+        format!("cov {}%", snapshot.cov)
+    };
     panel_card(
         ui,
         tint(if snapshot.fail > 0 { ROSE } else { LIME }, 0.08),
@@ -1810,11 +2375,7 @@ fn test_snapshot(ui: &mut Ui, snapshot: &TaskTestSnapshot) {
                             .color(ROSE),
                     );
                 }
-                ui.label(
-                    RichText::new(format!("cov {}%", snapshot.cov))
-                        .monospace()
-                        .color(MUTED),
-                );
+                ui.label(RichText::new(coverage_label).monospace().color(MUTED));
             });
         },
     );
@@ -1835,10 +2396,13 @@ fn metric_row(ui: &mut Ui, metric: &TaskLiveMetric) {
 
 fn pipeline_icon(icon: &str) -> &'static str {
     match icon {
+        "git" => "⑂",
+        "gh" => "◎",
         "pkg" => "□",
         "ts" => "⬡",
         "lint" => "✎",
         "test" => "◆",
+        "coverage" => "▦",
         "build" => "⚡",
         "visual" => "◉",
         "deploy" => "▲",
@@ -1861,6 +2425,28 @@ fn status_color(status: &str) -> Color32 {
     }
 }
 
+fn workspace_status_color(status: &str) -> Color32 {
+    match status {
+        "synced" | "done" => LIME,
+        "active" | "in_progress" | "open" | "current" => CYAN,
+        "review" | "approved" | "merged" => BLUE,
+        "draft" | "queued" => VIOLET,
+        "blocked" | "stale" => ROSE,
+        "ahead" => ORANGE,
+        "closed" => DIM,
+        _ => MUTED,
+    }
+}
+
+fn priority_color(priority: &str) -> Color32 {
+    match priority {
+        "P0" => ROSE,
+        "P1" => ORANGE,
+        "P2" => GOLD,
+        _ => MUTED,
+    }
+}
+
 fn agent_color(agent: &str) -> Color32 {
     match agent {
         "Architect" => GOLD,
@@ -1869,6 +2455,15 @@ fn agent_color(agent: &str) -> Color32 {
         "Stylist" => PINK,
         "Tester" => LIME,
         "DevOps" => BLUE,
+        "Repo" => GOLD,
+        "Git" => ORANGE,
+        "Tree" => CYAN,
+        "Hub" => BLUE,
+        "Diff" => CYAN,
+        "Checks" => LIME,
+        "Review" => GOLD,
+        "Coverage" => ORANGE,
+        "Release" => VIOLET,
         _ => MUTED,
     }
 }

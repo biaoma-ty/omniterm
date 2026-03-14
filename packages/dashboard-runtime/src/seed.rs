@@ -3,6 +3,8 @@ use dashboard_contracts::{
     DashboardState, DashboardSummary, DashboardTask, DashboardTest, DebugConsoleLine, DebugFrame,
     DebugScope, DebugSession, DebugVariable, DetailPanelState, PipelineStep, PipelineSummary,
     PipelineTotals, ReviewItem, TaskGitInfo, TaskLiveMetric, TaskTestSnapshot, TestCodeLine,
+    WorkspaceBranch, WorkspaceCommit, WorkspaceIssue, WorkspaceMilestone, WorkspaceOpsState,
+    WorkspacePullRequest, WorkspaceRepository,
 };
 
 pub fn create_dashboard_state() -> DashboardState {
@@ -27,6 +29,7 @@ pub fn create_dashboard_state() -> DashboardState {
         detail: build_detail(),
     };
 
+    crate::workspace::hydrate_dashboard_state(&mut state);
     refresh_derived_state(&mut state);
     state
 }
@@ -48,25 +51,36 @@ pub fn refresh_derived_state(state: &mut DashboardState) {
         .iter()
         .filter(|test| test.status == "pass")
         .count() as u16;
+    let failed = state
+        .detail
+        .tests
+        .iter()
+        .filter(|test| test.status == "fail")
+        .count() as u16;
     let total = state.detail.tests.len() as u16;
+    let coverage = if state.detail.coverage.files.is_empty() {
+        0
+    } else {
+        state.detail.coverage.lines
+    };
 
     state.summary = DashboardSummary {
         done,
         running,
         passed,
         total,
-        failed: total.saturating_sub(passed),
-        coverage: state.detail.coverage.lines,
+        failed,
+        coverage,
     };
 
     state.detail.pipeline.totals = PipelineTotals {
         total,
         passed,
-        failed: total.saturating_sub(passed),
-        coverage: state.detail.coverage.lines,
+        failed,
+        coverage,
     };
 
-    state.detail.code_coverage = state.detail.coverage.lines;
+    state.detail.code_coverage = coverage;
 }
 
 fn build_tasks() -> Vec<DashboardTask> {
@@ -386,6 +400,7 @@ fn build_detail() -> DetailPanelState {
         reviewer: "Sonnet".into(),
         reviews: build_reviews(),
         pipeline: build_pipeline(),
+        workspace: build_workspace(),
     }
 }
 
@@ -903,6 +918,126 @@ fn build_pipeline() -> PipelineSummary {
     }
 }
 
+fn build_workspace() -> WorkspaceOpsState {
+    WorkspaceOpsState {
+        repository: WorkspaceRepository {
+            name: "omniterm".into(),
+            root: "~/Develop/Source/Learn/Agents/omniterm".into(),
+            remote: "github.com/biaoma-ty/omniterm".into(),
+            current_branch: "feat/metric-cards".into(),
+            version: "0.14.0-alpha.3".into(),
+            next_version: "0.14.0-alpha.4".into(),
+            dirty_files: 4,
+            staged_files: 2,
+            ahead: 3,
+            behind: 1,
+            last_sync: "2m ago".into(),
+        },
+        branches: vec![
+            workspace_branch(
+                "main",
+                "synced",
+                "Embed runtime and add GitHub Actions",
+                Some("origin/main"),
+                0,
+                0,
+                false,
+            ),
+            workspace_branch(
+                "feat/metric-cards",
+                "active",
+                "Metric cards lane in progress",
+                Some("origin/feat/metric-cards"),
+                3,
+                1,
+                true,
+            ),
+            workspace_branch(
+                "feat/charts",
+                "review",
+                "Charts lane awaiting review",
+                Some("origin/feat/charts"),
+                2,
+                0,
+                false,
+            ),
+            workspace_branch(
+                "feat/table",
+                "blocked",
+                "Table lane blocked on fixture updates",
+                Some("origin/feat/table"),
+                1,
+                2,
+                false,
+            ),
+        ],
+        issues: vec![
+            workspace_issue(
+                "#128",
+                "Metric trend indicator missing stable selector",
+                "in_progress",
+                "P1",
+                vec!["Codex"],
+                vec!["cards", "P1"],
+            ),
+            workspace_issue(
+                "#131",
+                "Table lane blocked on stale schema fixture",
+                "blocked",
+                "P0",
+                vec!["Backend"],
+                vec!["table", "P0", "blocked"],
+            ),
+            workspace_issue(
+                "#133",
+                "Charts lane needs review on tooltip density",
+                "review",
+                "P2",
+                vec!["Design"],
+                vec!["charts", "P2", "review"],
+            ),
+        ],
+        pull_requests: vec![
+            workspace_pr(
+                "PR #42",
+                "feat: ship metric cards lane",
+                "draft",
+                "feat/metric-cards",
+                vec!["Sonnet".into(), "Mabiao".into()],
+                5,
+                6,
+                "8m ago",
+            ),
+            workspace_pr(
+                "PR #41",
+                "feat: charts workspace lane",
+                "review",
+                "feat/charts",
+                vec!["Mabiao".into()],
+                7,
+                7,
+                "21m ago",
+            ),
+        ],
+        milestones: vec![
+            workspace_milestone("Workspace graph", "done", 100, "shipped"),
+            workspace_milestone("Metric cards lane", "active", 78, "today"),
+            workspace_milestone("Review + merge train", "active", 64, "today"),
+            workspace_milestone("Preview release", "queued", 24, "tomorrow"),
+        ],
+        recent_commits: vec![WorkspaceCommit {
+            sha: "seed".into(),
+            short_sha: "seed".into(),
+            author: "system".into(),
+            relative_time: "fallback".into(),
+            summary: "Seed workspace data".into(),
+        }],
+        git_connected: false,
+        github_connected: false,
+        source_label: "seed fallback".into(),
+    }
+}
+
 fn pipeline_step(
     name: &str,
     status: &str,
@@ -916,5 +1051,74 @@ fn pipeline_step(
         time: time.into(),
         icon: icon.into(),
         detail: detail.map(str::to_owned),
+    }
+}
+
+fn workspace_branch(
+    name: &str,
+    status: &str,
+    tip: &str,
+    upstream: Option<&str>,
+    ahead: u16,
+    behind: u16,
+    current: bool,
+) -> WorkspaceBranch {
+    WorkspaceBranch {
+        name: name.into(),
+        status: status.into(),
+        tip: tip.into(),
+        upstream: upstream.map(str::to_owned),
+        ahead,
+        behind,
+        current,
+    }
+}
+
+fn workspace_issue(
+    id: &str,
+    title: &str,
+    status: &str,
+    priority: &str,
+    assignees: Vec<&str>,
+    labels: Vec<&str>,
+) -> WorkspaceIssue {
+    WorkspaceIssue {
+        id: id.into(),
+        title: title.into(),
+        status: status.into(),
+        priority: priority.into(),
+        assignees: assignees.into_iter().map(str::to_owned).collect(),
+        labels: labels.into_iter().map(str::to_owned).collect(),
+    }
+}
+
+fn workspace_pr(
+    id: &str,
+    title: &str,
+    status: &str,
+    branch: &str,
+    reviewers: Vec<String>,
+    checks_passed: u16,
+    checks_total: u16,
+    updated_at: &str,
+) -> WorkspacePullRequest {
+    WorkspacePullRequest {
+        id: id.into(),
+        title: title.into(),
+        status: status.into(),
+        branch: branch.into(),
+        reviewers,
+        checks_passed,
+        checks_total,
+        updated_at: updated_at.into(),
+    }
+}
+
+fn workspace_milestone(name: &str, status: &str, progress: u16, eta: &str) -> WorkspaceMilestone {
+    WorkspaceMilestone {
+        name: name.into(),
+        status: status.into(),
+        progress,
+        eta: eta.into(),
     }
 }
