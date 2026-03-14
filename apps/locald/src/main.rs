@@ -1,11 +1,17 @@
+mod agent;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
-use axum::extract::{Path, State};
+use agent::AgentService;
+use axum::extract::{Path, Query, State};
 use axum::http::{Method, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use dashboard_contracts::{DashboardEnvelope, DashboardState};
+use dashboard_contracts::{
+    AgentEventsEnvelope, AgentProvidersEnvelope, AgentSessionEnvelope, AgentSessionInputRequest,
+    AgentSessionsEnvelope, CreateAgentSessionRequest, DashboardEnvelope, DashboardState,
+};
 use dashboard_runtime::{DashboardAction, RuntimeStore};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
@@ -13,6 +19,7 @@ use tracing::info;
 #[derive(Clone)]
 struct AppState {
     runtime: Arc<RwLock<RuntimeStore>>,
+    agent_service: AgentService,
 }
 
 #[derive(serde::Serialize)]
@@ -26,6 +33,12 @@ struct ErrorResponse {
     message: String,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentEventsQuery {
+    since: Option<u64>,
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -37,12 +50,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState {
         runtime: Arc::new(RwLock::new(RuntimeStore::new())),
+        agent_service: AgentService::new(),
     };
 
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/dashboard", get(get_dashboard))
         .route("/api/dashboard/actions/{action}", post(dispatch_action))
+        .route("/api/agent/providers", get(list_agent_providers))
+        .route(
+            "/api/agent/sessions",
+            get(list_agent_sessions).post(create_agent_session),
+        )
+        .route("/api/agent/sessions/{session_id}", get(get_agent_session))
+        .route(
+            "/api/agent/sessions/{session_id}/events",
+            get(get_agent_session_events),
+        )
+        .route(
+            "/api/agent/sessions/{session_id}/input",
+            post(submit_agent_session_input),
+        )
+        .route(
+            "/api/agent/sessions/{session_id}/cancel",
+            post(cancel_agent_session),
+        )
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -103,4 +135,82 @@ async fn dispatch_action(
         .dispatch(action);
 
     Ok(Json(DashboardEnvelope { state: next }))
+}
+
+async fn list_agent_providers(State(state): State<AppState>) -> Json<AgentProvidersEnvelope> {
+    Json(state.agent_service.list_providers())
+}
+
+async fn list_agent_sessions(State(state): State<AppState>) -> Json<AgentSessionsEnvelope> {
+    Json(state.agent_service.list_sessions())
+}
+
+async fn create_agent_session(
+    State(state): State<AppState>,
+    Json(request): Json<CreateAgentSessionRequest>,
+) -> Result<(StatusCode, Json<AgentSessionEnvelope>), (StatusCode, Json<ErrorResponse>)> {
+    let envelope = state
+        .agent_service
+        .create_session(request)
+        .map_err(invalid_request)?;
+
+    Ok((StatusCode::CREATED, Json(envelope)))
+}
+
+async fn get_agent_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Result<Json<AgentSessionEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let envelope = state
+        .agent_service
+        .get_session(&session_id)
+        .map_err(not_found)?;
+
+    Ok(Json(envelope))
+}
+
+async fn get_agent_session_events(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<AgentEventsQuery>,
+) -> Result<Json<AgentEventsEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let envelope = state
+        .agent_service
+        .get_events(&session_id, query.since)
+        .map_err(not_found)?;
+
+    Ok(Json(envelope))
+}
+
+async fn submit_agent_session_input(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(input): Json<AgentSessionInputRequest>,
+) -> Result<Json<AgentSessionEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let envelope = state
+        .agent_service
+        .submit_input(&session_id, input)
+        .map_err(invalid_request)?;
+
+    Ok(Json(envelope))
+}
+
+async fn cancel_agent_session(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> Result<Json<AgentSessionEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let envelope = state
+        .agent_service
+        .cancel_session(&session_id)
+        .map_err(not_found)?;
+
+    Ok(Json(envelope))
+}
+
+fn invalid_request(message: String) -> (StatusCode, Json<ErrorResponse>) {
+    (StatusCode::BAD_REQUEST, Json(ErrorResponse { message }))
+}
+
+fn not_found(message: String) -> (StatusCode, Json<ErrorResponse>) {
+    (StatusCode::NOT_FOUND, Json(ErrorResponse { message }))
 }
