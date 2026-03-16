@@ -1448,3 +1448,146 @@ impl CliAdapterKind {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn api_request(cwd: &Path) -> CreateAgentSessionRequest {
+        CreateAgentSessionRequest {
+            provider_id: "api-remote".into(),
+            prompt: "Investigate the latest failing check".into(),
+            title: None,
+            cwd: Some(cwd.display().to_string()),
+            model: Some("gpt-test".into()),
+            provider_config: Some(AgentSessionProviderConfig {
+                command: None,
+                base_url: Some("https://example.invalid/v1".into()),
+                auth_env: Some("OMNITERM_TEST_TOKEN".into()),
+            }),
+        }
+    }
+
+    #[test]
+    fn create_api_session_bootstraps_waiting_input() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = AgentService::new();
+
+        let envelope = service
+            .create_session(api_request(tempdir.path()))
+            .expect("create session");
+
+        assert_eq!(envelope.session.provider_id, "api-remote");
+        assert_eq!(envelope.session.status, AgentSessionStatus::WaitingInput);
+        assert_eq!(envelope.session.model.as_deref(), Some("gpt-test"));
+        assert_eq!(envelope.session.cwd, tempdir.path().display().to_string());
+        assert_eq!(
+            envelope.session.title,
+            "Investigate the latest failing check"
+        );
+
+        assert!(envelope.events.iter().any(|event| {
+            event.kind == AgentEventKind::System
+                && event.text.as_deref() == Some("API provider skeleton is ready.")
+                && event
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("https://example.invalid/v1"))
+        }));
+        assert!(envelope.events.iter().any(|event| {
+            event.kind == AgentEventKind::Status
+                && event.text.as_deref() == Some("waitingInput")
+                && event.detail.as_deref()
+                    == Some("Waiting for input to build a remote API request.")
+        }));
+    }
+
+    #[test]
+    fn submit_input_to_api_session_records_assistant_message_and_returns_waiting_input() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = AgentService::new();
+        let session = service
+            .create_session(api_request(tempdir.path()))
+            .expect("create session");
+
+        let envelope = service
+            .submit_input(
+                &session.session.id,
+                AgentSessionInputRequest {
+                    text: "summarize the failing job".into(),
+                },
+            )
+            .expect("submit input");
+
+        assert_eq!(envelope.session.status, AgentSessionStatus::WaitingInput);
+
+        let events = service
+            .get_events(&session.session.id, None)
+            .expect("get events")
+            .events;
+
+        assert!(events.iter().any(|event| {
+            event.kind == AgentEventKind::Status
+                && event.text.as_deref() == Some("running")
+                && event.detail.as_deref() == Some("API session accepted input.")
+        }));
+        assert!(events.iter().any(|event| {
+            event.kind == AgentEventKind::Message
+                && event.role.as_deref() == Some("assistant")
+                && event.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("https://example.invalid/v1")
+                        && detail.contains("summarize the failing job")
+                })
+        }));
+        assert!(events.iter().any(|event| {
+            event.kind == AgentEventKind::Status
+                && event.text.as_deref() == Some("waitingInput")
+                && event.detail.as_deref()
+                    == Some("API adapter is ready for another input or HTTP execution wiring.")
+        }));
+    }
+
+    #[test]
+    fn cancelled_session_rejects_follow_up_input() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = AgentService::new();
+        let session = service
+            .create_session(api_request(tempdir.path()))
+            .expect("create session");
+
+        let envelope = service
+            .cancel_session(&session.session.id)
+            .expect("cancel session");
+        assert_eq!(envelope.session.status, AgentSessionStatus::Cancelled);
+
+        let error = service
+            .submit_input(
+                &session.session.id,
+                AgentSessionInputRequest {
+                    text: "retry".into(),
+                },
+            )
+            .expect_err("cancelled session should reject input");
+
+        assert!(error.contains("is no longer accepting input"));
+    }
+
+    #[test]
+    fn create_session_rejects_unknown_provider() {
+        let service = AgentService::new();
+
+        let error = service
+            .create_session(CreateAgentSessionRequest {
+                provider_id: "missing-provider".into(),
+                prompt: "hi".into(),
+                title: None,
+                cwd: None,
+                model: None,
+                provider_config: None,
+            })
+            .expect_err("unknown provider should fail");
+
+        assert!(error.contains("Unknown provider"));
+    }
+}

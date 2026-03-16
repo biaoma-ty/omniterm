@@ -845,3 +845,148 @@ fn resolve_executable(program: &str) -> Option<PathBuf> {
         .map(|directory| directory.join(program))
         .find(|candidate| candidate.is_file())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn parse_publish_diagnostics_maps_lsp_fields() {
+        let diagnostics = parse_publish_diagnostics(
+            Some(&json!({
+                "uri": "file:///tmp/src/lib.rs",
+                "diagnostics": [
+                    {
+                        "range": {
+                            "start": { "line": 4, "character": 2 },
+                            "end": { "line": 4, "character": 9 }
+                        },
+                        "severity": 1,
+                        "message": "mismatched types",
+                        "source": "rust-analyzer",
+                        "code": "E0308"
+                    }
+                ]
+            })),
+            "file:///tmp/src/lib.rs",
+        )
+        .expect("matching uri should parse");
+
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].line, 5);
+        assert_eq!(diagnostics[0].column, 3);
+        assert_eq!(diagnostics[0].end_line, 5);
+        assert_eq!(diagnostics[0].end_column, 10);
+        assert_eq!(diagnostics[0].severity, LspDiagnosticSeverity::Error);
+        assert_eq!(diagnostics[0].message, "mismatched types");
+        assert_eq!(diagnostics[0].source.as_deref(), Some("rust-analyzer"));
+        assert_eq!(diagnostics[0].code.as_deref(), Some("E0308"));
+
+        assert!(parse_publish_diagnostics(
+            Some(&json!({
+                "uri": "file:///tmp/src/other.rs",
+                "diagnostics": []
+            })),
+            "file:///tmp/src/lib.rs"
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn parse_document_symbols_supports_both_lsp_shapes() {
+        let symbols = parse_document_symbols(Some(&json!([
+            {
+                "name": "WorkspaceState",
+                "kind": 23,
+                "detail": "struct",
+                "range": {
+                    "start": { "line": 10, "character": 0 },
+                    "end": { "line": 24, "character": 1 }
+                },
+                "selectionRange": {
+                    "start": { "line": 10, "character": 7 },
+                    "end": { "line": 10, "character": 21 }
+                },
+                "children": [
+                    {
+                        "name": "repository",
+                        "kind": 8,
+                        "range": {
+                            "start": { "line": 11, "character": 4 },
+                            "end": { "line": 11, "character": 22 }
+                        },
+                        "selectionRange": {
+                            "start": { "line": 11, "character": 4 },
+                            "end": { "line": 11, "character": 14 }
+                        }
+                    }
+                ]
+            },
+            {
+                "name": "build_router",
+                "kind": 12,
+                "containerName": "impl LocaldApp",
+                "location": {
+                    "range": {
+                        "start": { "line": 40, "character": 0 },
+                        "end": { "line": 65, "character": 1 }
+                    }
+                }
+            }
+        ])));
+
+        assert_eq!(symbols.len(), 2);
+        assert_eq!(symbols[0].name, "WorkspaceState");
+        assert_eq!(symbols[0].kind, "Struct");
+        assert_eq!(symbols[0].line, 11);
+        assert_eq!(symbols[0].children.len(), 1);
+        assert_eq!(symbols[0].children[0].name, "repository");
+        assert_eq!(symbols[1].name, "build_router");
+        assert_eq!(symbols[1].kind, "Function");
+        assert_eq!(symbols[1].detail.as_deref(), Some("impl LocaldApp"));
+    }
+
+    #[test]
+    fn resolve_target_paths_expands_relative_paths_from_workspace_root() {
+        let tempdir = tempdir().expect("tempdir");
+        let root = tempdir.path();
+        fs::create_dir_all(root.join("src")).expect("create src");
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write Cargo.toml");
+        fs::write(root.join("src").join("lib.rs"), "pub fn demo() {}\n").expect("write lib.rs");
+
+        let (resolved_root, resolved_path) =
+            resolve_target_paths(&root.display().to_string(), "src/lib.rs").expect("resolve path");
+
+        assert_eq!(resolved_root, root.canonicalize().expect("canonical root"));
+        assert_eq!(
+            resolved_path,
+            root.join("src")
+                .join("lib.rs")
+                .canonicalize()
+                .expect("canonical path")
+        );
+    }
+
+    #[test]
+    fn analyze_document_marks_non_rust_files_as_unsupported() {
+        let service = LspService::new();
+        let envelope = service.analyze_document(LspDocumentAnalysisRequest {
+            root: "/tmp/workspace".into(),
+            path: "/tmp/workspace/README.md".into(),
+        });
+
+        assert_eq!(envelope.analysis.status, LspAnalysisStatus::Unsupported);
+        assert_eq!(envelope.analysis.language, "unknown");
+        assert!(envelope.analysis.diagnostics.is_empty());
+        assert!(envelope.analysis.symbols.is_empty());
+        assert_eq!(
+            envelope.analysis.error.as_deref(),
+            Some("No LSP server is configured for this file type yet.")
+        );
+    }
+}
