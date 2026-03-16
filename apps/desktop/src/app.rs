@@ -1,11 +1,17 @@
 use std::collections::{BTreeSet, HashMap};
+use std::env;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::locald::{LocaldBridge, LocaldResponse};
 use dashboard_contracts::{
-    CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary, DashboardConnection,
-    DashboardState, DashboardTask, DashboardTest, DebugSession, DetailPanelState, PipelineStep,
-    ReviewItem, TaskLiveMetric, TaskTestSnapshot, TestCodeLine, WorkspaceBranch, WorkspaceIssue,
-    WorkspaceMilestone, WorkspacePullRequest,
+    AgentEvent, AgentEventKind, AgentProvider, AgentSession, AgentSessionInputRequest,
+    AgentSessionStatus, CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary,
+    CreateAgentSessionRequest, DashboardConnection, DashboardState, DashboardTask, DashboardTest,
+    DebugSession, DetailPanelState, LspAnalysisStatus, LspDiagnostic, LspDiagnosticSeverity,
+    LspDocumentAnalysis, LspDocumentAnalysisRequest, LspDocumentSymbol, LspServerInfo,
+    PipelineStep, ReviewItem, TaskLiveMetric, TaskTestSnapshot, TestCodeLine, WorkspaceBranch,
+    WorkspaceIssue, WorkspaceMilestone, WorkspacePullRequest,
 };
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, CentralPanel, Color32, Context, FontFamily, FontId,
@@ -69,8 +75,68 @@ enum DetailTab {
     CiCd,
 }
 
+#[derive(Clone)]
+enum AgentConnectionState {
+    Checking,
+    Starting,
+    Ready,
+    Error(String),
+}
+
+struct AgentPanelState {
+    connection: AgentConnectionState,
+    providers: Vec<AgentProvider>,
+    selected_provider_id: Option<String>,
+    session: Option<AgentSession>,
+    events: Vec<AgentEvent>,
+    next_event_cursor: u64,
+    health_in_flight: bool,
+    providers_in_flight: bool,
+    sessions_in_flight: bool,
+    session_in_flight: bool,
+    events_in_flight: bool,
+    startup_attempted: bool,
+    startup_started_at: Option<Instant>,
+    restored_session: bool,
+    last_health_check: Option<Instant>,
+    last_events_poll: Option<Instant>,
+}
+
+impl Default for AgentPanelState {
+    fn default() -> Self {
+        Self {
+            connection: AgentConnectionState::Checking,
+            providers: Vec::new(),
+            selected_provider_id: None,
+            session: None,
+            events: Vec::new(),
+            next_event_cursor: 0,
+            health_in_flight: false,
+            providers_in_flight: false,
+            sessions_in_flight: false,
+            session_in_flight: false,
+            events_in_flight: false,
+            startup_attempted: false,
+            startup_started_at: None,
+            restored_session: false,
+            last_health_check: None,
+            last_events_poll: None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodeIntelligenceState {
+    servers: Vec<LspServerInfo>,
+    analysis: Option<LspDocumentAnalysis>,
+    analysis_target: Option<String>,
+    servers_in_flight: bool,
+    analysis_in_flight: bool,
+}
+
 pub struct NexusDesktopApp {
     runtime: RuntimeStore,
+    locald: LocaldBridge,
     dashboard: DashboardState,
     selected_id: Option<String>,
     input_text: String,
@@ -79,6 +145,8 @@ pub struct NexusDesktopApp {
     expanded_test: Option<u16>,
     breakpoints: BTreeSet<u16>,
     elapsed_anchor: Option<(u16, Instant)>,
+    agent: AgentPanelState,
+    code_intel: CodeIntelligenceState,
 }
 
 impl NexusDesktopApp {
@@ -89,6 +157,7 @@ impl NexusDesktopApp {
         let dashboard = runtime.snapshot();
 
         let mut app = Self {
+            locald: LocaldBridge::new(),
             selected_id: Some(dashboard.selected_task_id.clone()),
             runtime,
             dashboard,
@@ -98,8 +167,11 @@ impl NexusDesktopApp {
             expanded_test: Some(1),
             breakpoints: BTreeSet::from([8, 14]),
             elapsed_anchor: None,
+            agent: AgentPanelState::default(),
+            code_intel: CodeIntelligenceState::default(),
         };
         app.apply_dashboard(app.dashboard.clone());
+        app.bootstrap_agent_backend();
         app
     }
 
@@ -160,18 +232,453 @@ impl NexusDesktopApp {
             .and_then(|selected_id| state.tasks.iter().find(|task| task.id == *selected_id))
     }
 
+    fn bootstrap_agent_backend(&mut self) {
+        self.agent.connection = if self.locald.is_custom_url() {
+            AgentConnectionState::Checking
+        } else {
+            AgentConnectionState::Starting
+        };
+        self.request_locald_health();
+    }
+
+    fn request_locald_health(&mut self) {
+        if self.agent.health_in_flight {
+            return;
+        }
+        self.agent.health_in_flight = true;
+        self.agent.last_health_check = Some(Instant::now());
+        self.locald.request_health();
+    }
+
+    fn request_agent_providers(&mut self) {
+        if self.agent.providers_in_flight {
+            return;
+        }
+        self.agent.providers_in_flight = true;
+        self.locald.request_providers();
+    }
+
+    fn request_agent_sessions(&mut self) {
+        if self.agent.sessions_in_flight {
+            return;
+        }
+        self.agent.sessions_in_flight = true;
+        self.locald.request_sessions();
+    }
+
+    fn request_agent_session(&mut self, session_id: &str) {
+        if self.agent.session_in_flight {
+            return;
+        }
+        self.agent.session_in_flight = true;
+        self.locald.request_session(session_id);
+    }
+
+    fn request_agent_events(&mut self, session_id: &str, since: u64) {
+        if self.agent.events_in_flight {
+            return;
+        }
+        self.agent.events_in_flight = true;
+        self.agent.last_events_poll = Some(Instant::now());
+        self.locald.request_events(session_id, since);
+    }
+
+    fn request_lsp_servers(&mut self) {
+        if self.code_intel.servers_in_flight {
+            return;
+        }
+        self.code_intel.servers_in_flight = true;
+        self.locald.request_lsp_servers();
+    }
+
+    fn request_current_file_analysis(&mut self) {
+        let Some((root, path)) = self.current_code_analysis_target() else {
+            self.code_intel.analysis = None;
+            self.code_intel.analysis_target = None;
+            return;
+        };
+
+        let target = format!("{root}::{path}");
+        if self.code_intel.analysis_in_flight
+            || self.code_intel.analysis_target.as_deref() == Some(target.as_str())
+        {
+            return;
+        }
+
+        self.code_intel.analysis_in_flight = true;
+        self.code_intel.analysis_target = Some(target);
+        self.code_intel.analysis = None;
+        self.locald
+            .request_lsp_analysis(LspDocumentAnalysisRequest { root, path });
+    }
+
+    fn refresh_current_file_analysis(&mut self) {
+        self.code_intel.analysis_target = None;
+        self.request_current_file_analysis();
+    }
+
+    fn ensure_selected_provider(&mut self) {
+        if self.agent.selected_provider_id.is_some() || self.agent.providers.is_empty() {
+            return;
+        }
+
+        let preferred = self
+            .agent
+            .providers
+            .iter()
+            .find(|provider| provider.id == "cli-local" && provider.available)
+            .or_else(|| {
+                self.agent
+                    .providers
+                    .iter()
+                    .find(|provider| provider.available)
+            })
+            .or_else(|| self.agent.providers.first());
+
+        self.agent.selected_provider_id = preferred.map(|provider| provider.id.clone());
+    }
+
+    fn agent_cwd(&self) -> String {
+        let root = self.dashboard.detail.workspace.repository.root.trim();
+        if root.is_empty() {
+            env::current_dir()
+                .map(|cwd| cwd.display().to_string())
+                .unwrap_or_else(|_| ".".into())
+        } else {
+            root.to_string()
+        }
+    }
+
+    fn current_code_analysis_target(&self) -> Option<(String, String)> {
+        let root = self.dashboard.detail.workspace.repository.root.trim();
+        let relative = self.dashboard.detail.code_file.trim();
+        if relative.is_empty() {
+            return None;
+        }
+
+        let root_path = if root.is_empty() {
+            env::current_dir().ok()?
+        } else {
+            PathBuf::from(root)
+        };
+
+        let file_path = if Path::new(relative).is_absolute() {
+            PathBuf::from(relative)
+        } else {
+            root_path.join(relative)
+        };
+
+        let root_path = root_path.canonicalize().unwrap_or(root_path);
+        let file_path = file_path.canonicalize().unwrap_or(file_path);
+
+        Some((
+            root_path.display().to_string(),
+            file_path.display().to_string(),
+        ))
+    }
+
+    fn analysis_matches_current_file(&self) -> bool {
+        let Some(analysis) = self.code_intel.analysis.as_ref() else {
+            return false;
+        };
+        let Some((root, path)) = self.current_code_analysis_target() else {
+            return false;
+        };
+
+        analysis.root == root && analysis.path == path
+    }
+
+    fn reset_agent_session(&mut self) {
+        self.agent.session = None;
+        self.agent.events.clear();
+        self.agent.next_event_cursor = 0;
+        self.agent.restored_session = true;
+        self.error = None;
+    }
+
+    fn apply_agent_envelope(&mut self, session: AgentSession, events: Vec<AgentEvent>) {
+        self.agent.next_event_cursor = events.iter().map(|event| event.id).max().unwrap_or(0);
+        self.agent.session = Some(session);
+        self.agent.events = events;
+    }
+
+    fn handle_locald_response(&mut self, response: LocaldResponse) {
+        match response {
+            LocaldResponse::Health(result) => {
+                self.agent.health_in_flight = false;
+                match result {
+                    Ok(()) => {
+                        self.agent.connection = AgentConnectionState::Ready;
+                        if self.agent.providers.is_empty() {
+                            self.request_agent_providers();
+                        }
+                        if !self.agent.restored_session && self.agent.session.is_none() {
+                            self.request_agent_sessions();
+                        }
+                    }
+                    Err(error) => {
+                        if self.locald.is_custom_url() {
+                            self.agent.connection = AgentConnectionState::Error(format!(
+                                "Unable to reach {}: {error}",
+                                self.locald.base_url()
+                            ));
+                        } else if !self.agent.startup_attempted {
+                            match self.locald.ensure_started() {
+                                Ok(_) => {
+                                    self.agent.startup_attempted = true;
+                                    self.agent.startup_started_at = Some(Instant::now());
+                                    self.agent.connection = AgentConnectionState::Starting;
+                                }
+                                Err(start_error) => {
+                                    self.agent.connection =
+                                        AgentConnectionState::Error(start_error.clone());
+                                    self.error = Some(start_error);
+                                }
+                            }
+                        } else if self
+                            .agent
+                            .startup_started_at
+                            .map(|started_at| started_at.elapsed() > Duration::from_secs(25))
+                            .unwrap_or(false)
+                        {
+                            let message = format!(
+                                "Timed out waiting for locald at {}.",
+                                self.locald.base_url()
+                            );
+                            self.agent.connection = AgentConnectionState::Error(message.clone());
+                            self.error = Some(message);
+                        } else {
+                            self.agent.connection = AgentConnectionState::Starting;
+                        }
+                    }
+                }
+            }
+            LocaldResponse::Providers(result) => {
+                self.agent.providers_in_flight = false;
+                match result {
+                    Ok(envelope) => {
+                        self.agent.providers = envelope.providers;
+                        self.ensure_selected_provider();
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to load AI providers: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::Sessions(result) => {
+                self.agent.sessions_in_flight = false;
+                self.agent.restored_session = true;
+                match result {
+                    Ok(envelope) => {
+                        if self.agent.session.is_none() {
+                            if let Some(session) = envelope.sessions.iter().max_by_key(|session| {
+                                session.updated_at.parse::<u64>().unwrap_or(0)
+                            }) {
+                                self.request_agent_session(&session.id);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to list AI sessions: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::Session(result) => {
+                self.agent.session_in_flight = false;
+                match result {
+                    Ok(envelope) => {
+                        self.apply_agent_envelope(envelope.session, envelope.events);
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to sync AI session: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::Events(result) => {
+                self.agent.events_in_flight = false;
+                match result {
+                    Ok(envelope) => {
+                        let previous_cursor = self.agent.next_event_cursor;
+                        self.agent.session = Some(envelope.session);
+                        for event in envelope.events {
+                            if event.id > previous_cursor
+                                && !self
+                                    .agent
+                                    .events
+                                    .iter()
+                                    .any(|existing| existing.id == event.id)
+                            {
+                                self.agent.events.push(event);
+                            }
+                        }
+                        self.agent.next_event_cursor = envelope.next_event_id.saturating_sub(1);
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to poll AI events: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::LspServers(result) => {
+                self.code_intel.servers_in_flight = false;
+                match result {
+                    Ok(envelope) => {
+                        self.code_intel.servers = envelope.servers;
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to load LSP servers: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::LspAnalysis(result) => {
+                self.code_intel.analysis_in_flight = false;
+                match result {
+                    Ok(envelope) => {
+                        self.code_intel.analysis_target = Some(format!(
+                            "{}::{}",
+                            envelope.analysis.root, envelope.analysis.path
+                        ));
+                        self.code_intel.analysis = Some(envelope.analysis);
+                    }
+                    Err(error) => {
+                        self.code_intel.analysis = None;
+                        self.error = Some(format!("Failed to analyze code with LSP: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn process_locald_responses(&mut self) {
+        while let Some(response) = self.locald.try_recv() {
+            self.handle_locald_response(response);
+        }
+    }
+
+    fn tick_agent_backend(&mut self) {
+        self.process_locald_responses();
+
+        let health_interval = match self.agent.connection {
+            AgentConnectionState::Ready => Duration::from_secs(15),
+            _ => Duration::from_secs(2),
+        };
+
+        if !self.agent.health_in_flight
+            && self
+                .agent
+                .last_health_check
+                .map(|check| check.elapsed() >= health_interval)
+                .unwrap_or(true)
+        {
+            self.request_locald_health();
+        }
+
+        if !matches!(self.agent.connection, AgentConnectionState::Ready) {
+            return;
+        }
+
+        if self.agent.providers.is_empty() && !self.agent.providers_in_flight {
+            self.request_agent_providers();
+        }
+
+        if self.code_intel.servers.is_empty() && !self.code_intel.servers_in_flight {
+            self.request_lsp_servers();
+        }
+
+        if !self.agent.restored_session
+            && self.agent.session.is_none()
+            && !self.agent.sessions_in_flight
+        {
+            self.request_agent_sessions();
+        }
+
+        let should_sync_analysis = self.active_tab == DetailTab::Code
+            && (!self.analysis_matches_current_file() || self.code_intel.analysis.is_none());
+        if should_sync_analysis && !self.code_intel.analysis_in_flight {
+            self.request_current_file_analysis();
+        }
+
+        let should_poll_events = self
+            .agent
+            .session
+            .as_ref()
+            .map(|session| matches!(session.status, AgentSessionStatus::Running))
+            .unwrap_or(false);
+
+        if should_poll_events
+            && !self.agent.events_in_flight
+            && self
+                .agent
+                .last_events_poll
+                .map(|poll| poll.elapsed() >= Duration::from_millis(700))
+                .unwrap_or(true)
+        {
+            if let Some(session_id) = self
+                .agent
+                .session
+                .as_ref()
+                .map(|session| session.id.clone())
+            {
+                self.request_agent_events(&session_id, self.agent.next_event_cursor);
+            }
+        }
+    }
+
     fn submit_prompt(&mut self) {
         let input = self.input_text.trim().to_string();
         if input.is_empty() {
             return;
         }
 
-        if let Some(action) = infer_action_from_prompt(&input) {
-            self.dispatch_action(action);
-            self.input_text.clear();
-        } else {
-            self.error = Some("Prompt did not map to a known local action.".into());
+        if !matches!(self.agent.connection, AgentConnectionState::Ready) {
+            self.error = Some("AI backend is not ready yet.".into());
+            return;
         }
+
+        if self.agent.session_in_flight || self.agent.events_in_flight {
+            self.error =
+                Some("AI session is still syncing. Wait for the current request to finish.".into());
+            return;
+        }
+
+        if self
+            .agent
+            .session
+            .as_ref()
+            .map(|session| matches!(session.status, AgentSessionStatus::Running))
+            .unwrap_or(false)
+        {
+            self.error = Some("The current AI session is still running.".into());
+            return;
+        }
+
+        let Some(provider_id) = self.agent.selected_provider_id.clone() else {
+            self.error = Some("No AI provider is available from locald.".into());
+            return;
+        };
+
+        if let Some(session_id) = self
+            .agent
+            .session
+            .as_ref()
+            .map(|session| session.id.clone())
+        {
+            self.agent.session_in_flight = true;
+            self.locald
+                .send_input(&session_id, AgentSessionInputRequest { text: input });
+        } else {
+            self.agent.session_in_flight = true;
+            self.locald.create_session(CreateAgentSessionRequest {
+                provider_id,
+                prompt: input,
+                title: None,
+                cwd: Some(self.agent_cwd()),
+                model: None,
+                provider_config: None,
+            });
+        }
+
+        self.error = None;
+        self.input_text.clear();
     }
 
     fn show_top_bar(&mut self, ctx: &Context, state: &DashboardState) {
@@ -300,7 +807,233 @@ impl NexusDesktopApp {
         }
     }
 
+    fn show_agent_panel(&mut self, ctx: &Context) {
+        SidePanel::left("desktop_agent_panel")
+            .default_width(360.0)
+            .min_width(300.0)
+            .frame(Frame::none().fill(SURFACE))
+            .show(ctx, |ui| {
+                Frame::none()
+                    .fill(SURFACE)
+                    .inner_margin(Margin::same(12.0))
+                    .show(ui, |ui| {
+                        panel_card(ui, ELEVATED, Some(BORDER), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("AI Console").size(18.0).strong().color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.add(chip_button("↺ Reconnect", CYAN)).clicked() {
+                                        self.request_locald_health();
+                                    }
+                                    chip(
+                                        ui,
+                                        agent_connection_label(&self.agent.connection),
+                                        agent_connection_color(&self.agent.connection),
+                                    );
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {}",
+                                    self.locald.base_url(),
+                                    if self.locald.started_by_app() {
+                                        "managed locald"
+                                    } else {
+                                        "external locald"
+                                    }
+                                ))
+                                .monospace()
+                                .color(DIM),
+                            );
+                            if let AgentConnectionState::Error(message) = &self.agent.connection {
+                                ui.add_space(6.0);
+                                ui.label(RichText::new(message).monospace().color(ROSE));
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        panel_card(ui, CARD, Some(BORDER), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Providers").monospace().color(DIM).strong());
+                                let can_switch = self.agent.session.is_none();
+                                if self.agent.providers.is_empty() {
+                                    ui.label(
+                                        RichText::new("Waiting for locald to publish providers...")
+                                            .monospace()
+                                            .color(MUTED),
+                                    );
+                                } else {
+                                    for provider in &self.agent.providers {
+                                        let selected = self
+                                            .agent
+                                            .selected_provider_id
+                                            .as_deref()
+                                            == Some(provider.id.as_str());
+                                        let tone = if provider.id == "api-remote" {
+                                            GOLD
+                                        } else {
+                                            CYAN
+                                        };
+                                        let button = Button::new(
+                                            RichText::new(format!(
+                                                "{}{}",
+                                                provider.label,
+                                                if provider.available { "" } else { " unavailable" }
+                                            ))
+                                            .monospace()
+                                            .color(if selected { tone } else { DIM }),
+                                        )
+                                        .fill(if selected {
+                                            tint(tone, 0.12)
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if selected { tone } else { BORDER },
+                                        ))
+                                        .rounding(Rounding::same(8.0));
+
+                                        if ui
+                                            .add_enabled(can_switch && provider.available, button)
+                                            .clicked()
+                                        {
+                                            self.agent.selected_provider_id =
+                                                Some(provider.id.clone());
+                                        }
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        panel_card(ui, CARD, Some(BORDER), |ui| {
+                            if let Some(session) = self.agent.session.clone() {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&session.title).strong().color(TEXT));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if matches!(session.status, AgentSessionStatus::Running)
+                                            && ui.add(chip_button("■ Cancel", ROSE)).clicked()
+                                        {
+                                            self.agent.session_in_flight = true;
+                                            self.locald.cancel_session(&session.id);
+                                        }
+                                        if ui.add(chip_button("＋ New Session", CYAN)).clicked() {
+                                            self.reset_agent_session();
+                                        }
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    chip(ui, &session.provider_id, VIOLET);
+                                    chip(
+                                        ui,
+                                        agent_session_status_label(session.status),
+                                        workspace_status_color(agent_session_status_label(
+                                            session.status,
+                                        )),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("cwd · {}", session.cwd))
+                                        .monospace()
+                                        .color(DIM),
+                                );
+                            } else {
+                                ui.label(RichText::new("No active AI session").strong().color(TEXT));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(
+                                        "The first prompt will create a session through /api/agent/sessions and continue over the same session id.",
+                                    )
+                                    .monospace()
+                                    .color(DIM),
+                                );
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ScrollArea::vertical()
+                            .id_source("desktop_agent_events")
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                if self.agent.events.is_empty() {
+                                    panel_card(ui, CARD, Some(BORDER), |ui| {
+                                        ui.label(
+                                            RichText::new("No AI events yet.")
+                                                .monospace()
+                                                .color(DIM),
+                                        );
+                                    });
+                                } else {
+                                    for event in &self.agent.events {
+                                        self.agent_event_row(ui, event);
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            });
+                    });
+            });
+    }
+
+    fn agent_event_row(&self, ui: &mut Ui, event: &AgentEvent) {
+        let (tone, label) = match event.kind {
+            AgentEventKind::Input => (CYAN, "user"),
+            AgentEventKind::Message => (VIOLET, event.role.as_deref().unwrap_or("assistant")),
+            AgentEventKind::Status => (GOLD, "status"),
+            AgentEventKind::Error => (ROSE, "error"),
+            AgentEventKind::System => (BLUE, "system"),
+        };
+
+        panel_card(ui, tint(tone, 0.08), Some(tint(tone, 0.18)), |ui| {
+            ui.horizontal(|ui| {
+                chip(ui, label, tone);
+                if let Some(role) = &event.role {
+                    ui.label(RichText::new(role).monospace().color(DIM));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&event.created_at).monospace().color(DIM));
+                });
+            });
+            if let Some(text) = &event.text {
+                ui.add_space(6.0);
+                ui.label(RichText::new(text).monospace().color(SOFT));
+            }
+            if let Some(detail) = &event.detail {
+                ui.add_space(4.0);
+                ui.label(RichText::new(detail).monospace().color(MUTED));
+            }
+        });
+    }
+
     fn show_prompt_bar(&mut self, ctx: &Context) {
+        let send_enabled = matches!(self.agent.connection, AgentConnectionState::Ready)
+            && !self.input_text.trim().is_empty()
+            && !self.agent.session_in_flight
+            && !self.agent.events_in_flight
+            && !self
+                .agent
+                .session
+                .as_ref()
+                .map(|session| matches!(session.status, AgentSessionStatus::Running))
+                .unwrap_or(false);
+        let send_label = if self.agent.session.is_none() {
+            "Start Session"
+        } else {
+            "Send"
+        };
+        let hint_text = match self.agent.connection {
+            AgentConnectionState::Ready => {
+                "Ask the repo agent to inspect code, run local CLI workflows, or summarize state"
+            }
+            AgentConnectionState::Starting => "Starting locald and waiting for providers...",
+            AgentConnectionState::Checking => "Checking locald health...",
+            AgentConnectionState::Error(_) => {
+                "AI backend unavailable. Reconnect after locald is ready."
+            }
+        };
+
         TopBottomPanel::bottom("desktop_prompt_bar")
             .exact_height(76.0)
             .frame(
@@ -321,7 +1054,7 @@ impl NexusDesktopApp {
                             let response = ui.add_sized(
                                 [ui.available_width() - 8.0, 24.0],
                                 TextEdit::singleline(&mut self.input_text)
-                                    .hint_text("“刷新仓库状态” · “运行本地检查” · “查看 PR 状态”")
+                                    .hint_text(hint_text)
                                     .font(FontId::monospace(13.0))
                                     .text_color(TEXT)
                                     .desired_width(f32::INFINITY),
@@ -335,7 +1068,10 @@ impl NexusDesktopApp {
                         });
 
                     if ui
-                        .add_sized([120.0, 42.0], chip_button("Send", CYAN))
+                        .add_enabled_ui(send_enabled, |ui| {
+                            ui.add_sized([140.0, 42.0], chip_button(send_label, CYAN))
+                        })
+                        .inner
                         .clicked()
                     {
                         self.submit_prompt();
@@ -640,9 +1376,31 @@ impl NexusDesktopApp {
                     },
                     ORANGE,
                 );
+                if let Some(server) = self
+                    .code_intel
+                    .servers
+                    .iter()
+                    .find(|server| server.language == "rust")
+                {
+                    chip(ui, &format!("lsp {}", lsp_server_label(server)), BLUE);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new(RichText::new("Refresh LSP").monospace().color(TEXT))
+                                .fill(ELEVATED)
+                                .stroke(Stroke::new(1.0, BORDER_LIT)),
+                        )
+                        .clicked()
+                    {
+                        self.refresh_current_file_analysis();
+                    }
+                });
             });
         });
 
+        ui.add_space(8.0);
+        self.show_code_insights(ui);
         ui.add_space(8.0);
         if detail.code_lines.is_empty() {
             panel_card(ui, CARD, Some(BORDER), |ui| {
@@ -749,6 +1507,146 @@ impl NexusDesktopApp {
                     }
                 });
             });
+    }
+
+    fn current_code_analysis(&self) -> Option<&LspDocumentAnalysis> {
+        if !self.analysis_matches_current_file() {
+            return None;
+        }
+
+        self.code_intel.analysis.as_ref()
+    }
+
+    fn show_code_insights(&self, ui: &mut Ui) {
+        if self.code_intel.analysis_in_flight {
+            panel_card(ui, ELEVATED, Some(BORDER), |ui| {
+                ui.label(
+                    RichText::new("Loading rust-analyzer diagnostics and symbols…")
+                        .monospace()
+                        .color(SOFT),
+                );
+            });
+            return;
+        }
+
+        let Some(analysis) = self.current_code_analysis() else {
+            panel_card(ui, ELEVATED, Some(BORDER), |ui| {
+                ui.label(
+                    RichText::new("No live code intelligence is loaded for this file yet.")
+                        .monospace()
+                        .color(DIM),
+                );
+            });
+            return;
+        };
+
+        let (error_count, warning_count, info_count, hint_count) =
+            diagnostic_counts(&analysis.diagnostics);
+
+        panel_card(ui, ELEVATED, Some(BORDER), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                chip(
+                    ui,
+                    lsp_analysis_label(analysis),
+                    lsp_analysis_color(analysis.status),
+                );
+                chip(
+                    ui,
+                    &format!("{} diagnostics", analysis.diagnostics.len()),
+                    BLUE,
+                );
+                chip(ui, &format!("{} symbols", analysis.symbols.len()), CYAN);
+                if error_count > 0 {
+                    chip(ui, &format!("{error_count} errors"), ROSE);
+                }
+                if warning_count > 0 {
+                    chip(ui, &format!("{warning_count} warnings"), ORANGE);
+                }
+                if info_count > 0 {
+                    chip(ui, &format!("{info_count} info"), BLUE);
+                }
+                if hint_count > 0 {
+                    chip(ui, &format!("{hint_count} hints"), MUTED);
+                }
+            });
+
+            if let Some(error) = &analysis.error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(error).monospace().color(ROSE));
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.label(RichText::new("Diagnostics").strong().color(SOFT));
+            ui.add_space(6.0);
+            if analysis.diagnostics.is_empty() {
+                let copy = if matches!(analysis.status, LspAnalysisStatus::Ready) {
+                    "No diagnostics reported for the current file."
+                } else {
+                    "Diagnostics are not available for the current file."
+                };
+                ui.label(RichText::new(copy).monospace().color(DIM));
+            } else {
+                for diagnostic in analysis.diagnostics.iter().take(6) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} L{}:{}",
+                                diagnostic_severity_label(diagnostic.severity),
+                                diagnostic.line,
+                                diagnostic.column
+                            ))
+                            .monospace()
+                            .color(diagnostic_severity_color(diagnostic.severity)),
+                        );
+                        ui.label(RichText::new(&diagnostic.message).color(SOFT));
+                        if let Some(source) = &diagnostic.source {
+                            ui.label(RichText::new(format!("({source})")).monospace().color(DIM));
+                        }
+                    });
+                }
+                if analysis.diagnostics.len() > 6 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} more diagnostics hidden",
+                            analysis.diagnostics.len() - 6
+                        ))
+                        .monospace()
+                        .color(DIM),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.label(RichText::new("Symbols").strong().color(SOFT));
+            ui.add_space(6.0);
+            if analysis.symbols.is_empty() {
+                ui.label(
+                    RichText::new("No document symbols were returned for this file.")
+                        .monospace()
+                        .color(DIM),
+                );
+            } else {
+                let mut remaining = 16usize;
+                for symbol in &analysis.symbols {
+                    if remaining == 0 {
+                        break;
+                    }
+                    show_document_symbol(ui, symbol, 0, &mut remaining);
+                }
+                if remaining == 0 {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Outline truncated to the first 16 symbols.")
+                            .monospace()
+                            .color(DIM),
+                    );
+                }
+            }
+        });
     }
 
     fn show_tests_tab(
@@ -1710,11 +2608,13 @@ impl NexusDesktopApp {
 impl eframe::App for NexusDesktopApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
+        self.tick_agent_backend();
 
         let state = self.dashboard.clone();
 
         self.show_top_bar(ctx, &state);
         self.show_error_banner(ctx);
+        self.show_agent_panel(ctx);
         self.show_prompt_bar(ctx);
 
         let selected_task = self.selected_task(&state).cloned();
@@ -1775,45 +2675,6 @@ fn configure_theme(ctx: &Context) {
     style.visuals.selection.bg_fill = tint(VIOLET, 0.20);
     style.visuals.selection.stroke = Stroke::new(1.0, VIOLET);
     ctx.set_style(style);
-}
-
-fn infer_action_from_prompt(input: &str) -> Option<&'static str> {
-    let normalized = input.to_lowercase();
-    if normalized.contains("调试") || normalized.contains("debug") {
-        Some("start-debug")
-    } else if normalized.contains("分支")
-        || normalized.contains("branch")
-        || normalized.contains("仓库")
-        || normalized.contains("repo")
-        || normalized.contains("sync")
-    {
-        Some("sync-workspace")
-    } else if normalized.contains("pr")
-        || normalized.contains("review")
-        || normalized.contains("合并请求")
-        || normalized.contains("评审")
-    {
-        Some("request-review")
-    } else if normalized.contains("路径")
-        || normalized.contains("diff")
-        || normalized.contains("变更")
-        || normalized.contains("文件")
-    {
-        Some("generate-tests")
-    } else if normalized.contains("覆盖")
-        || normalized.contains("coverage")
-        || normalized.contains("测试")
-    {
-        Some("run-all-tests")
-    } else if normalized.contains("修复") || normalized.contains("fix") {
-        Some("apply-fix")
-    } else if normalized.contains("重置") || normalized.contains("reset") {
-        Some("reset")
-    } else if normalized.contains("跑") || normalized.contains("run") {
-        Some("run-all-tests")
-    } else {
-        None
-    }
 }
 
 fn window_controls(ui: &mut Ui, ctx: &Context, is_maximized: bool) {
@@ -2435,6 +3296,124 @@ fn workspace_status_color(status: &str) -> Color32 {
         "ahead" => ORANGE,
         "closed" => DIM,
         _ => MUTED,
+    }
+}
+
+fn agent_connection_label(state: &AgentConnectionState) -> &'static str {
+    match state {
+        AgentConnectionState::Checking => "checking",
+        AgentConnectionState::Starting => "starting",
+        AgentConnectionState::Ready => "ready",
+        AgentConnectionState::Error(_) => "error",
+    }
+}
+
+fn agent_connection_color(state: &AgentConnectionState) -> Color32 {
+    match state {
+        AgentConnectionState::Checking => ORANGE,
+        AgentConnectionState::Starting => BLUE,
+        AgentConnectionState::Ready => LIME,
+        AgentConnectionState::Error(_) => ROSE,
+    }
+}
+
+fn agent_session_status_label(status: AgentSessionStatus) -> &'static str {
+    match status {
+        AgentSessionStatus::Queued => "queued",
+        AgentSessionStatus::Ready => "ready",
+        AgentSessionStatus::Running => "running",
+        AgentSessionStatus::WaitingInput => "waitingInput",
+        AgentSessionStatus::Completed => "completed",
+        AgentSessionStatus::Failed => "failed",
+        AgentSessionStatus::Cancelled => "cancelled",
+    }
+}
+
+fn lsp_server_label(server: &LspServerInfo) -> &'static str {
+    match server.status {
+        dashboard_contracts::LspServerStatus::Ready => "ready",
+        dashboard_contracts::LspServerStatus::Unavailable => "unavailable",
+    }
+}
+
+fn lsp_analysis_label(analysis: &LspDocumentAnalysis) -> &'static str {
+    match analysis.status {
+        LspAnalysisStatus::Ready => "lsp ready",
+        LspAnalysisStatus::Unsupported => "lsp unsupported",
+        LspAnalysisStatus::Unavailable => "lsp unavailable",
+        LspAnalysisStatus::Failed => "lsp failed",
+    }
+}
+
+fn lsp_analysis_color(status: LspAnalysisStatus) -> Color32 {
+    match status {
+        LspAnalysisStatus::Ready => CYAN,
+        LspAnalysisStatus::Unsupported => MUTED,
+        LspAnalysisStatus::Unavailable => ORANGE,
+        LspAnalysisStatus::Failed => ROSE,
+    }
+}
+
+fn diagnostic_counts(diagnostics: &[LspDiagnostic]) -> (usize, usize, usize, usize) {
+    diagnostics.iter().fold((0, 0, 0, 0), |counts, diagnostic| {
+        match diagnostic.severity {
+            LspDiagnosticSeverity::Error => (counts.0 + 1, counts.1, counts.2, counts.3),
+            LspDiagnosticSeverity::Warning => (counts.0, counts.1 + 1, counts.2, counts.3),
+            LspDiagnosticSeverity::Information => (counts.0, counts.1, counts.2 + 1, counts.3),
+            LspDiagnosticSeverity::Hint => (counts.0, counts.1, counts.2, counts.3 + 1),
+        }
+    })
+}
+
+fn diagnostic_severity_label(severity: LspDiagnosticSeverity) -> &'static str {
+    match severity {
+        LspDiagnosticSeverity::Error => "error",
+        LspDiagnosticSeverity::Warning => "warn",
+        LspDiagnosticSeverity::Information => "info",
+        LspDiagnosticSeverity::Hint => "hint",
+    }
+}
+
+fn diagnostic_severity_color(severity: LspDiagnosticSeverity) -> Color32 {
+    match severity {
+        LspDiagnosticSeverity::Error => ROSE,
+        LspDiagnosticSeverity::Warning => ORANGE,
+        LspDiagnosticSeverity::Information => BLUE,
+        LspDiagnosticSeverity::Hint => MUTED,
+    }
+}
+
+fn show_document_symbol(
+    ui: &mut Ui,
+    symbol: &LspDocumentSymbol,
+    depth: usize,
+    remaining: &mut usize,
+) {
+    if *remaining == 0 {
+        return;
+    }
+
+    *remaining -= 1;
+    ui.horizontal(|ui| {
+        ui.add_space((depth as f32) * 12.0);
+        ui.label(
+            RichText::new(format!(
+                "{} {} · L{}",
+                symbol.kind, symbol.name, symbol.line
+            ))
+            .monospace()
+            .color(SOFT),
+        );
+        if let Some(detail) = &symbol.detail {
+            ui.label(RichText::new(detail).monospace().color(DIM));
+        }
+    });
+
+    for child in &symbol.children {
+        if *remaining == 0 {
+            break;
+        }
+        show_document_symbol(ui, child, depth + 1, remaining);
     }
 }
 

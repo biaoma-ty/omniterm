@@ -1,4 +1,5 @@
 mod agent;
+mod lsp;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -11,8 +12,10 @@ use axum::{Json, Router};
 use dashboard_contracts::{
     AgentEventsEnvelope, AgentProvidersEnvelope, AgentSessionEnvelope, AgentSessionInputRequest,
     AgentSessionsEnvelope, CreateAgentSessionRequest, DashboardEnvelope, DashboardState,
+    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspServersEnvelope,
 };
 use dashboard_runtime::{DashboardAction, RuntimeStore};
+use lsp::LspService;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
@@ -20,6 +23,7 @@ use tracing::info;
 struct AppState {
     runtime: Arc<RwLock<RuntimeStore>>,
     agent_service: AgentService,
+    lsp_service: LspService,
 }
 
 #[derive(serde::Serialize)]
@@ -51,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         runtime: Arc::new(RwLock::new(RuntimeStore::new())),
         agent_service: AgentService::new(),
+        lsp_service: LspService::new(),
     };
 
     let app = Router::new()
@@ -75,6 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/agent/sessions/{session_id}/cancel",
             post(cancel_agent_session),
         )
+        .route("/api/lsp/servers", get(list_lsp_servers))
+        .route("/api/lsp/documents/analyze", post(analyze_lsp_document))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -207,10 +214,33 @@ async fn cancel_agent_session(
     Ok(Json(envelope))
 }
 
+async fn list_lsp_servers(State(state): State<AppState>) -> Json<LspServersEnvelope> {
+    Json(state.lsp_service.list_servers())
+}
+
+async fn analyze_lsp_document(
+    State(state): State<AppState>,
+    Json(request): Json<LspDocumentAnalysisRequest>,
+) -> Result<Json<LspDocumentAnalysisEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let service = state.lsp_service;
+    let envelope = tokio::task::spawn_blocking(move || service.analyze_document(request))
+        .await
+        .map_err(|error| internal_error(format!("Failed to join LSP analysis task: {error}")))?;
+
+    Ok(Json(envelope))
+}
+
 fn invalid_request(message: String) -> (StatusCode, Json<ErrorResponse>) {
     (StatusCode::BAD_REQUEST, Json(ErrorResponse { message }))
 }
 
 fn not_found(message: String) -> (StatusCode, Json<ErrorResponse>) {
     (StatusCode::NOT_FOUND, Json(ErrorResponse { message }))
+}
+
+fn internal_error(message: String) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorResponse { message }),
+    )
 }
