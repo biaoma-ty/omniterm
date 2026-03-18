@@ -6,9 +6,10 @@ use std::thread;
 use std::time::Duration;
 
 use dashboard_contracts::{
-    AgentEventsEnvelope, AgentProvidersEnvelope, AgentSessionEnvelope, AgentSessionInputRequest,
-    AgentSessionsEnvelope, CreateAgentSessionRequest, LspDocumentAnalysisEnvelope,
-    LspDocumentAnalysisRequest, LspServersEnvelope,
+    AgentEventsEnvelope, AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope,
+    AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionsEnvelope,
+    CreateAgentSessionRequest, DashboardEnvelope, DashboardState, DashboardWorkspaceRequest,
+    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspServersEnvelope,
 };
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -17,7 +18,11 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub enum LocaldResponse {
     Health(Result<(), String>),
+    Dashboard(Result<DashboardState, String>),
+    DashboardAction(String, Result<DashboardState, String>),
+    DashboardWorkspace(String, Result<DashboardState, String>),
     Providers(Result<AgentProvidersEnvelope, String>),
+    ProviderTest(Result<AgentProviderTestResult, String>),
     Sessions(Result<AgentSessionsEnvelope, String>),
     Session(Result<AgentSessionEnvelope, String>),
     Events(Result<AgentEventsEnvelope, String>),
@@ -124,11 +129,54 @@ impl LocaldBridge {
         });
     }
 
+    pub fn request_dashboard(&self) {
+        let sender = self.response_tx.clone();
+        let url = format!("{}/api/dashboard", self.base_url);
+        thread::spawn(move || {
+            let _ = sender.send(LocaldResponse::Dashboard(http_get(&url)));
+        });
+    }
+
+    pub fn dispatch_dashboard_action(&self, action: &str) {
+        let sender = self.response_tx.clone();
+        let action_name = action.to_string();
+        let url = format!("{}/api/dashboard/actions/{action}", self.base_url);
+        thread::spawn(move || {
+            let _ = sender.send(LocaldResponse::DashboardAction(
+                action_name,
+                http_post_json::<_, DashboardEnvelope>(&url, &EmptyBody {})
+                    .map(|envelope| envelope.state),
+            ));
+        });
+    }
+
+    pub fn switch_dashboard_workspace(&self, root: &str) {
+        let sender = self.response_tx.clone();
+        let url = format!("{}/api/dashboard/workspace", self.base_url);
+        let request = DashboardWorkspaceRequest { root: root.into() };
+        let requested_root = request.root.clone();
+        thread::spawn(move || {
+            let _ = sender.send(LocaldResponse::DashboardWorkspace(
+                requested_root,
+                http_post_json::<_, DashboardEnvelope>(&url, &request)
+                    .map(|envelope| envelope.state),
+            ));
+        });
+    }
+
     pub fn request_providers(&self) {
         let sender = self.response_tx.clone();
         let url = format!("{}/api/agent/providers", self.base_url);
         thread::spawn(move || {
             let _ = sender.send(LocaldResponse::Providers(http_get(&url)));
+        });
+    }
+
+    pub fn test_provider(&self, request: AgentProviderTestRequest) {
+        let sender = self.response_tx.clone();
+        let url = format!("{}/api/agent/providers/test", self.base_url);
+        thread::spawn(move || {
+            let _ = sender.send(LocaldResponse::ProviderTest(http_post_json(&url, &request)));
         });
     }
 

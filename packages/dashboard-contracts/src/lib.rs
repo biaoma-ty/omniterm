@@ -362,6 +362,12 @@ pub struct DashboardEnvelope {
     pub state: DashboardState,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardWorkspaceRequest {
+    pub root: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AgentProviderKind {
@@ -427,6 +433,8 @@ pub struct AgentSessionProviderConfig {
     pub base_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub auth_env: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -487,6 +495,27 @@ pub struct AgentSessionInputRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AgentProvidersEnvelope {
     pub providers: Vec<AgentProvider>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProviderTestRequest {
+    pub provider_id: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub provider_config: Option<AgentSessionProviderConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProviderTestResult {
+    pub provider_id: String,
+    pub ok: bool,
+    pub checked_at: String,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

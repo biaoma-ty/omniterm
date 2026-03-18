@@ -9,6 +9,7 @@ repository = "https://github.com/biaoma-ty/omniterm"
 dashboard-contracts = { path = "../../packages/dashboard-contracts" }
 dashboard-runtime = { path = "../../packages/dashboard-runtime" }
 eframe = "0.27.2"
+keyring = { version = "3.6.3", features = ["apple-native"] }
 rfd = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

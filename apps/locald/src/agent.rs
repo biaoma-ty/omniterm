@@ -10,11 +10,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashboard_contracts::{
     AgentEvent, AgentEventKind, AgentEventsEnvelope, AgentProvider, AgentProviderKind,
-    AgentProvidersEnvelope, AgentSession, AgentSessionEnvelope, AgentSessionInputRequest,
-    AgentSessionProviderConfig, AgentSessionStatus, AgentSessionsEnvelope, AgentTransport,
-    CreateAgentSessionRequest,
+    AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope, AgentSession,
+    AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionProviderConfig, AgentSessionStatus,
+    AgentSessionsEnvelope, AgentTransport, CreateAgentSessionRequest,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Clone, Default)]
 pub struct AgentService {
@@ -59,6 +59,22 @@ struct CliRunRequest {
     cwd: PathBuf,
     stdin: Option<String>,
     summary: String,
+}
+
+#[derive(Debug, Clone)]
+struct ApiRunRequest {
+    session_id: String,
+    request_url: String,
+    model: String,
+    api_key: String,
+    messages: Vec<ApiMessage>,
+    summary: String,
+}
+
+#[derive(Debug, Clone)]
+struct ApiMessage {
+    role: String,
+    content: String,
 }
 
 struct SpawnedCliProcess {
@@ -151,6 +167,7 @@ impl AgentService {
                     command: None,
                     base_url: None,
                     auth_env: None,
+                    api_key: None,
                 },
             ),
             events: Vec::new(),
@@ -162,14 +179,6 @@ impl AgentService {
             &mut record,
             AgentSessionStatus::Queued,
             "Agent session created.",
-        );
-        append_event(
-            &self.inner.next_event_id,
-            &mut record,
-            AgentEventKind::Input,
-            Some("user"),
-            Some(request.prompt),
-            Some("Initial session prompt".into()),
         );
 
         match record.provider.kind {
@@ -195,6 +204,34 @@ impl AgentService {
             .insert(session_id, record);
 
         Ok(response)
+    }
+
+    pub fn test_provider(
+        &self,
+        request: AgentProviderTestRequest,
+    ) -> Result<AgentProviderTestResult, String> {
+        let provider = self.resolve_provider(&request.provider_id)?;
+        let config = request
+            .provider_config
+            .unwrap_or(AgentSessionProviderConfig {
+                command: None,
+                base_url: None,
+                auth_env: None,
+                api_key: None,
+            });
+
+        match provider.kind {
+            AgentProviderKind::Cli => {
+                self.inner
+                    .cli_provider
+                    .test(provider, config, request.model.as_deref())
+            }
+            AgentProviderKind::Api => {
+                self.inner
+                    .api_provider
+                    .test(provider, config, request.model.as_deref())
+            }
+        }
     }
 
     pub fn get_session(&self, session_id: &str) -> Result<AgentSessionEnvelope, String> {
@@ -477,6 +514,13 @@ impl AgentServiceInner {
         });
     }
 
+    fn session_status(&self, session_id: &str) -> Option<AgentSessionStatus> {
+        self.sessions
+            .read()
+            .ok()
+            .and_then(|sessions| sessions.get(session_id).map(|record| record.session.status))
+    }
+
     fn with_session_mut<T>(
         &self,
         session_id: &str,
@@ -574,6 +618,49 @@ impl CliProvider {
         }
     }
 
+    fn test(
+        &self,
+        provider: AgentProvider,
+        config: AgentSessionProviderConfig,
+        model: Option<&str>,
+    ) -> Result<AgentProviderTestResult, String> {
+        let command = config
+            .command
+            .or(provider.command)
+            .unwrap_or_else(|| vec!["codex".into()]);
+        let Some(executable) = command.first() else {
+            return Err("CLI provider needs a non-empty command vector.".into());
+        };
+
+        let checked_at = now_timestamp();
+        if let Some(path) = resolve_executable(executable) {
+            Ok(AgentProviderTestResult {
+                provider_id: provider.id,
+                ok: true,
+                checked_at,
+                summary: format!("CLI provider is ready via `{}`.", executable),
+                detail: Some(format!(
+                    "Resolved `{}` at {}. Adapter: {}. Model override: {}.",
+                    executable,
+                    path.display(),
+                    detect_cli_adapter(&command).label(),
+                    model.unwrap_or("default")
+                )),
+            })
+        } else {
+            Ok(AgentProviderTestResult {
+                provider_id: provider.id,
+                ok: false,
+                checked_at,
+                summary: format!("CLI executable `{}` was not found.", executable),
+                detail: Some(
+                    "Install the CLI binary or set providerConfig.command to an executable path."
+                        .into(),
+                ),
+            })
+        }
+    }
+
     fn prepare_run(
         &self,
         inner: &AgentServiceInner,
@@ -622,102 +709,381 @@ impl ApiProvider {
             base_url: Some(default_base_url),
             auth_env: Some(default_auth_env),
             notes: vec![
-                "API sessions are scaffolded for remote model execution.".into(),
-                "Pass `providerConfig.baseUrl` and `providerConfig.authEnv` to customize the target endpoint.".into(),
+                "API sessions call OpenAI-compatible `/chat/completions` endpoints.".into(),
+                "Pass `providerConfig.baseUrl`, `providerConfig.authEnv`, or `providerConfig.apiKey` to customize the target endpoint and auth.".into(),
             ],
         }
     }
 
     fn bootstrap(&self, next_event_id: &AtomicU64, record: &mut SessionRecord) {
-        let base_url = record
-            .provider_config
-            .base_url
-            .clone()
-            .or_else(|| record.provider.base_url.clone())
+        let base_url = resolve_api_base_url(&record.provider_config, &record.provider)
             .unwrap_or_else(|| "https://api.openai.com/v1".into());
-        let auth_env = record
-            .provider_config
-            .auth_env
-            .clone()
-            .or_else(|| record.provider.auth_env.clone())
+        let auth_env = resolve_api_auth_env(&record.provider_config, &record.provider)
             .unwrap_or_else(|| "OPENAI_API_KEY".into());
         record.provider_config.base_url = Some(base_url.clone());
         record.provider_config.auth_env = Some(auth_env.clone());
 
-        let token_present = env::var_os(&auth_env).is_some();
+        let auth_status = match resolve_api_token(&record.provider_config, &record.provider) {
+            Ok(_) if record.provider_config.api_key.is_some() => "direct key is set".into(),
+            Ok(_) => format!("auth env `{auth_env}` is set"),
+            Err(_) => format!("auth env `{auth_env}` is not set"),
+        };
         append_event(
             next_event_id,
             record,
             AgentEventKind::System,
             None,
-            Some("API provider skeleton is ready.".into()),
+            Some("API provider is ready.".into()),
             Some(format!(
-                "Configured endpoint `{base_url}` with model `{}`. Auth env `{auth_env}` {} set.",
+                "Configured endpoint `{base_url}` with model `{}`. {}.",
                 record
                     .session
                     .model
                     .clone()
                     .unwrap_or_else(|| "unspecified".into()),
-                if token_present { "is" } else { "is not" }
+                auth_status
             )),
         );
         append_status_event(
             next_event_id,
             record,
             AgentSessionStatus::WaitingInput,
-            "Waiting for input to build a remote API request.",
+            "Waiting for input to call the remote API.",
         );
+    }
+
+    fn test(
+        &self,
+        provider: AgentProvider,
+        config: AgentSessionProviderConfig,
+        model: Option<&str>,
+    ) -> Result<AgentProviderTestResult, String> {
+        let checked_at = now_timestamp();
+        let base_url = resolve_api_base_url(&config, &provider)
+            .unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let auth_env =
+            resolve_api_auth_env(&config, &provider).unwrap_or_else(|| "OPENAI_API_KEY".into());
+        let token = match resolve_api_token(&config, &provider) {
+            Ok(token) => token,
+            Err(error) => {
+                return Ok(AgentProviderTestResult {
+                    provider_id: provider.id,
+                    ok: false,
+                    checked_at,
+                    summary: "API provider is missing credentials.".into(),
+                    detail: Some(error),
+                });
+            }
+        };
+        let models_url = format!("{}/models", normalize_api_base_url(&base_url));
+
+        match ureq::get(&models_url)
+            .set("authorization", &format!("Bearer {token}"))
+            .set("accept", "application/json")
+            .call()
+        {
+            Ok(response) => Ok(AgentProviderTestResult {
+                provider_id: provider.id,
+                ok: true,
+                checked_at,
+                summary: format!("API provider reached `{models_url}`."),
+                detail: Some(format!(
+                    "HTTP {}. Model override: {}. Auth source: {}.",
+                    response.status(),
+                    model.unwrap_or("default"),
+                    if config
+                        .api_key
+                        .as_ref()
+                        .is_some_and(|key| !key.trim().is_empty())
+                    {
+                        "direct key"
+                    } else {
+                        auth_env.as_str()
+                    }
+                )),
+            }),
+            Err(error) => Ok(AgentProviderTestResult {
+                provider_id: provider.id,
+                ok: false,
+                checked_at,
+                summary: "API provider connectivity test failed.".into(),
+                detail: Some(format_ureq_error(error)),
+            }),
+        }
     }
 
     fn submit_input(
         &self,
-        next_event_id: &AtomicU64,
-        inner: &AgentServiceInner,
+        _next_event_id: &AtomicU64,
+        inner: &Arc<AgentServiceInner>,
         session_id: &str,
-        input: String,
+        _input: String,
     ) -> Result<(), String> {
+        let run = self.prepare_run(inner, session_id)?;
         inner.append_status_to_session(
             session_id,
             AgentSessionStatus::Running,
-            "API session accepted input.",
+            "Remote API request is running.",
         )?;
+        inner.append_event_to_session(
+            session_id,
+            AgentEventKind::System,
+            None,
+            Some("Remote API request started.".into()),
+            Some(run.summary.clone()),
+        );
 
-        inner.with_session_mut(session_id, |record| {
-            let base_url = record
-                .provider_config
-                .base_url
-                .clone()
-                .unwrap_or_else(|| "https://api.openai.com/v1".into());
-            let auth_env = record
-                .provider_config
-                .auth_env
-                .clone()
-                .unwrap_or_else(|| "OPENAI_API_KEY".into());
-            append_event(
-                next_event_id,
-                record,
+        let inner = Arc::clone(inner);
+        thread::spawn(move || run_api_request(inner, run));
+        Ok(())
+    }
+
+    fn prepare_run(
+        &self,
+        inner: &Arc<AgentServiceInner>,
+        session_id: &str,
+    ) -> Result<ApiRunRequest, String> {
+        let sessions = inner.sessions.read().expect("agent sessions lock poisoned");
+        let record = sessions
+            .get(session_id)
+            .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
+        let base_url = resolve_api_base_url(&record.provider_config, &record.provider)
+            .unwrap_or_else(|| "https://api.openai.com/v1".into());
+        let api_key = resolve_api_token(&record.provider_config, &record.provider)?;
+        let model = record
+            .session
+            .model
+            .clone()
+            .or_else(|| record.provider.default_model.clone())
+            .unwrap_or_else(|| "gpt-5.1".into());
+        let request_url = format!("{}/chat/completions", normalize_api_base_url(&base_url));
+        let request_summary_url = request_url.clone();
+        let messages = collect_api_messages(record);
+
+        Ok(ApiRunRequest {
+            session_id: record.session.id.clone(),
+            request_url,
+            model: model.clone(),
+            api_key,
+            messages,
+            summary: format!(
+                "POST {} with model `{}` and {} previous messages.",
+                request_summary_url,
+                model,
+                record
+                    .events
+                    .iter()
+                    .filter(|event| matches!(
+                        event.kind,
+                        AgentEventKind::Input | AgentEventKind::Message
+                    ))
+                    .count()
+            ),
+        })
+    }
+}
+
+fn resolve_api_base_url(
+    config: &AgentSessionProviderConfig,
+    provider: &AgentProvider,
+) -> Option<String> {
+    config
+        .base_url
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| provider.base_url.clone())
+}
+
+fn resolve_api_auth_env(
+    config: &AgentSessionProviderConfig,
+    provider: &AgentProvider,
+) -> Option<String> {
+    config
+        .auth_env
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| provider.auth_env.clone())
+}
+
+fn resolve_api_token(
+    config: &AgentSessionProviderConfig,
+    provider: &AgentProvider,
+) -> Result<String, String> {
+    if let Some(api_key) = config
+        .api_key
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+    {
+        return Ok(api_key);
+    }
+
+    let auth_env =
+        resolve_api_auth_env(config, provider).unwrap_or_else(|| "OPENAI_API_KEY".into());
+    env::var(&auth_env).map_err(|_| {
+        format!("No API key is configured. Set `providerConfig.apiKey` or export `{auth_env}`.")
+    })
+}
+
+fn normalize_api_base_url(base_url: &str) -> String {
+    base_url.trim_end_matches('/').to_string()
+}
+
+fn collect_api_messages(record: &SessionRecord) -> Vec<ApiMessage> {
+    record
+        .events
+        .iter()
+        .filter_map(|event| match event.kind {
+            AgentEventKind::Input => event.text.as_ref().map(|text| ApiMessage {
+                role: "user".into(),
+                content: text.clone(),
+            }),
+            AgentEventKind::Message => {
+                let role = event.role.as_deref().unwrap_or("assistant");
+                event.text.as_ref().map(|text| ApiMessage {
+                    role: role.into(),
+                    content: text.clone(),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_api_request(inner: Arc<AgentServiceInner>, run: ApiRunRequest) {
+    let payload = json!({
+        "model": run.model,
+        "messages": run.messages.iter().map(|message| {
+            json!({
+                "role": message.role,
+                "content": message.content,
+            })
+        }).collect::<Vec<_>>(),
+    });
+
+    let result = ureq::post(&run.request_url)
+        .set("authorization", &format!("Bearer {}", run.api_key))
+        .set("content-type", "application/json")
+        .set("accept", "application/json")
+        .send_json(payload);
+
+    if matches!(
+        inner.session_status(&run.session_id),
+        Some(AgentSessionStatus::Cancelled)
+    ) {
+        return;
+    }
+
+    match result {
+        Ok(response) => {
+            let body: Value = match response.into_json() {
+                Ok(body) => body,
+                Err(error) => {
+                    inner.append_event_to_session(
+                        &run.session_id,
+                        AgentEventKind::Error,
+                        None,
+                        Some("Failed to decode API response.".into()),
+                        Some(error.to_string()),
+                    );
+                    let _ = inner.append_status_to_session(
+                        &run.session_id,
+                        AgentSessionStatus::Failed,
+                        "Remote API returned an invalid JSON payload.",
+                    );
+                    return;
+                }
+            };
+
+            let assistant_text = extract_api_message_text(&body)
+                .unwrap_or_else(|| "Remote API returned a response without assistant text.".into());
+            inner.append_event_to_session(
+                &run.session_id,
                 AgentEventKind::Message,
                 Some("assistant"),
-                Some("API provider skeleton captured the request.".into()),
-                Some(format!(
-                    "Would POST to `{base_url}` with model `{}` and auth env `{auth_env}`. Input: {}",
-                    record
-                        .session
-                        .model
-                        .clone()
-                        .unwrap_or_else(|| "unspecified".into()),
-                    input
-                )),
+                Some(assistant_text),
+                Some(format!("Response received from `{}`.", run.request_url)),
             );
-            append_status_event(
-                next_event_id,
-                record,
+            let _ = inner.append_status_to_session(
+                &run.session_id,
                 AgentSessionStatus::WaitingInput,
-                "API adapter is ready for another input or HTTP execution wiring.",
+                "Remote API request completed.",
             );
-        })?;
+        }
+        Err(error) => {
+            let detail = format_ureq_error(error);
+            inner.append_event_to_session(
+                &run.session_id,
+                AgentEventKind::Error,
+                None,
+                Some("Remote API request failed.".into()),
+                Some(detail.clone()),
+            );
+            let _ = inner.append_status_to_session(
+                &run.session_id,
+                AgentSessionStatus::Failed,
+                &format!("Remote API request failed: {detail}"),
+            );
+        }
+    }
+}
 
-        Ok(())
+fn extract_api_message_text(body: &Value) -> Option<String> {
+    if let Some(text) = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+    {
+        return Some(text.into());
+    }
+
+    if let Some(parts) = body
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_array)
+    {
+        let text = parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.get("content").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+
+    if let Some(text) = body.get("output_text").and_then(Value::as_str) {
+        return Some(text.into());
+    }
+
+    if let Some(parts) = body.pointer("/output/0/content").and_then(Value::as_array) {
+        let text = parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.pointer("/text/value").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+
+    None
+}
+
+fn format_ureq_error(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(status, response) => {
+            let body = response
+                .into_string()
+                .unwrap_or_else(|_| "unable to read error body".into());
+            format!("HTTP {status}: {body}")
+        }
+        ureq::Error::Transport(error) => error.to_string(),
     }
 }
 
@@ -1452,21 +1818,110 @@ impl CliAdapterKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
     use tempfile::tempdir;
 
-    fn api_request(cwd: &Path) -> CreateAgentSessionRequest {
+    fn api_request(cwd: &Path, prompt: &str, base_url: String) -> CreateAgentSessionRequest {
         CreateAgentSessionRequest {
             provider_id: "api-remote".into(),
-            prompt: "Investigate the latest failing check".into(),
+            prompt: prompt.into(),
             title: None,
             cwd: Some(cwd.display().to_string()),
             model: Some("gpt-test".into()),
             provider_config: Some(AgentSessionProviderConfig {
                 command: None,
-                base_url: Some("https://example.invalid/v1".into()),
+                base_url: Some(base_url),
                 auth_env: Some("OMNITERM_TEST_TOKEN".into()),
+                api_key: Some("test-key".into()),
             }),
         }
+    }
+
+    fn spawn_mock_http_server(path: &str, body: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().expect("mock server address");
+        let expected_path = path.to_string();
+        let response_body = body.to_string();
+
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept mock request");
+            let request = read_mock_http_request(&mut stream);
+            assert!(
+                request.contains(&format!(" {expected_path} HTTP/1.1"))
+                    || request.contains(&format!(" {expected_path} HTTP/1.0"))
+            );
+
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write mock response");
+            stream.flush().expect("flush mock response");
+        });
+
+        format!("http://{address}/v1")
+    }
+
+    fn read_mock_http_request(stream: &mut std::net::TcpStream) -> String {
+        let mut buffer = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let mut header_end = None;
+        let mut content_length = 0_usize;
+
+        loop {
+            let bytes = stream.read(&mut chunk).expect("read mock request");
+            if bytes == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..bytes]);
+
+            if header_end.is_none() {
+                if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let end = position + 4;
+                    header_end = Some(end);
+                    let headers = String::from_utf8_lossy(&buffer[..position]);
+                    content_length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let lower = line.to_ascii_lowercase();
+                            lower
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                }
+            }
+
+            if let Some(end) = header_end {
+                if buffer.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    fn wait_for_status(
+        service: &AgentService,
+        session_id: &str,
+        target: AgentSessionStatus,
+    ) -> AgentSessionEnvelope {
+        for _ in 0..80 {
+            let envelope = service.get_session(session_id).expect("get session");
+            if envelope.session.status == target {
+                return envelope;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        service.get_session(session_id).expect("get final session")
     }
 
     #[test]
@@ -1475,21 +1930,22 @@ mod tests {
         let service = AgentService::new();
 
         let envelope = service
-            .create_session(api_request(tempdir.path()))
+            .create_session(api_request(
+                tempdir.path(),
+                "",
+                "https://example.invalid/v1".into(),
+            ))
             .expect("create session");
 
         assert_eq!(envelope.session.provider_id, "api-remote");
         assert_eq!(envelope.session.status, AgentSessionStatus::WaitingInput);
         assert_eq!(envelope.session.model.as_deref(), Some("gpt-test"));
         assert_eq!(envelope.session.cwd, tempdir.path().display().to_string());
-        assert_eq!(
-            envelope.session.title,
-            "Investigate the latest failing check"
-        );
+        assert_eq!(envelope.session.title, "Agent session");
 
         assert!(envelope.events.iter().any(|event| {
             event.kind == AgentEventKind::System
-                && event.text.as_deref() == Some("API provider skeleton is ready.")
+                && event.text.as_deref() == Some("API provider is ready.")
                 && event
                     .detail
                     .as_deref()
@@ -1498,8 +1954,7 @@ mod tests {
         assert!(envelope.events.iter().any(|event| {
             event.kind == AgentEventKind::Status
                 && event.text.as_deref() == Some("waitingInput")
-                && event.detail.as_deref()
-                    == Some("Waiting for input to build a remote API request.")
+                && event.detail.as_deref() == Some("Waiting for input to call the remote API.")
         }));
     }
 
@@ -1507,11 +1962,15 @@ mod tests {
     fn submit_input_to_api_session_records_assistant_message_and_returns_waiting_input() {
         let tempdir = tempdir().expect("tempdir");
         let service = AgentService::new();
+        let base_url = spawn_mock_http_server(
+            "/v1/chat/completions",
+            r#"{"choices":[{"message":{"content":"Ship the fix after review."}}]}"#,
+        );
         let session = service
-            .create_session(api_request(tempdir.path()))
+            .create_session(api_request(tempdir.path(), "", base_url))
             .expect("create session");
 
-        let envelope = service
+        service
             .submit_input(
                 &session.session.id,
                 AgentSessionInputRequest {
@@ -1519,8 +1978,11 @@ mod tests {
                 },
             )
             .expect("submit input");
-
-        assert_eq!(envelope.session.status, AgentSessionStatus::WaitingInput);
+        let envelope = wait_for_status(
+            &service,
+            &session.session.id,
+            AgentSessionStatus::WaitingInput,
+        );
 
         let events = service
             .get_events(&session.session.id, None)
@@ -1530,22 +1992,41 @@ mod tests {
         assert!(events.iter().any(|event| {
             event.kind == AgentEventKind::Status
                 && event.text.as_deref() == Some("running")
-                && event.detail.as_deref() == Some("API session accepted input.")
+                && event.detail.as_deref() == Some("Remote API request is running.")
         }));
         assert!(events.iter().any(|event| {
             event.kind == AgentEventKind::Message
                 && event.role.as_deref() == Some("assistant")
-                && event.detail.as_deref().is_some_and(|detail| {
-                    detail.contains("https://example.invalid/v1")
-                        && detail.contains("summarize the failing job")
-                })
+                && event.text.as_deref() == Some("Ship the fix after review.")
         }));
         assert!(events.iter().any(|event| {
             event.kind == AgentEventKind::Status
                 && event.text.as_deref() == Some("waitingInput")
-                && event.detail.as_deref()
-                    == Some("API adapter is ready for another input or HTTP execution wiring.")
+                && event.detail.as_deref() == Some("Remote API request completed.")
         }));
+        assert_eq!(envelope.session.status, AgentSessionStatus::WaitingInput);
+    }
+
+    #[test]
+    fn test_provider_reports_api_connectivity() {
+        let service = AgentService::new();
+        let base_url = spawn_mock_http_server("/v1/models", r#"{"data":[{"id":"gpt-test"}]}"#);
+
+        let result = service
+            .test_provider(AgentProviderTestRequest {
+                provider_id: "api-remote".into(),
+                model: Some("gpt-test".into()),
+                provider_config: Some(AgentSessionProviderConfig {
+                    command: None,
+                    base_url: Some(base_url),
+                    auth_env: Some("OMNITERM_TEST_TOKEN".into()),
+                    api_key: Some("test-key".into()),
+                }),
+            })
+            .expect("provider test");
+
+        assert!(result.ok);
+        assert!(result.summary.contains("/models"));
     }
 
     #[test]
@@ -1553,7 +2034,11 @@ mod tests {
         let tempdir = tempdir().expect("tempdir");
         let service = AgentService::new();
         let session = service
-            .create_session(api_request(tempdir.path()))
+            .create_session(api_request(
+                tempdir.path(),
+                "",
+                "https://example.invalid/v1".into(),
+            ))
             .expect("create session");
 
         let envelope = service

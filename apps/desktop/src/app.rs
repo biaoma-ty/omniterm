@@ -4,9 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::locald::{LocaldBridge, LocaldResponse};
+use crate::settings::{AgentSettings, AgentSettingsStore};
 use crate::workspaces::RecentWorkspaces;
 use dashboard_contracts::{
-    AgentEvent, AgentEventKind, AgentProvider, AgentSession, AgentSessionInputRequest,
+    AgentEvent, AgentEventKind, AgentProvider, AgentProviderKind, AgentProviderTestRequest,
+    AgentProviderTestResult, AgentSession, AgentSessionInputRequest, AgentSessionProviderConfig,
     AgentSessionStatus, CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary,
     CreateAgentSessionRequest, DashboardConnection, DashboardState, DashboardTask, DashboardTest,
     DebugSession, DetailPanelState, LspAnalysisStatus, LspDiagnostic, LspDiagnosticSeverity,
@@ -21,7 +23,7 @@ use eframe::egui::{
 };
 use rfd::FileDialog;
 
-use dashboard_runtime::{DashboardAction, RuntimeStore};
+use dashboard_runtime::create_dashboard_state;
 
 const BG: Color32 = Color32::from_rgb(0x07, 0x07, 0x0b);
 const SURFACE: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x12);
@@ -89,6 +91,10 @@ struct AgentPanelState {
     connection: AgentConnectionState,
     providers: Vec<AgentProvider>,
     selected_provider_id: Option<String>,
+    provider_test_in_flight: bool,
+    provider_test_result: Option<AgentProviderTestResult>,
+    pending_session_input: Option<String>,
+    bootstrap_session_input: Option<String>,
     session: Option<AgentSession>,
     events: Vec<AgentEvent>,
     next_event_cursor: u64,
@@ -110,6 +116,10 @@ impl Default for AgentPanelState {
             connection: AgentConnectionState::Checking,
             providers: Vec::new(),
             selected_provider_id: None,
+            provider_test_in_flight: false,
+            provider_test_result: None,
+            pending_session_input: None,
+            bootstrap_session_input: None,
             session: None,
             events: Vec::new(),
             next_event_cursor: 0,
@@ -137,10 +147,13 @@ struct CodeIntelligenceState {
 }
 
 pub struct NexusDesktopApp {
-    runtime: RuntimeStore,
     locald: LocaldBridge,
+    agent_settings_store: AgentSettingsStore,
+    agent_settings: AgentSettings,
     recent_workspaces: RecentWorkspaces,
     dashboard: DashboardState,
+    dashboard_in_flight: bool,
+    dashboard_loaded: bool,
     selected_id: Option<String>,
     input_text: String,
     error: Option<String>,
@@ -156,16 +169,20 @@ impl NexusDesktopApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         configure_theme(&cc.egui_ctx);
 
-        let runtime = RuntimeStore::new();
-        let dashboard = runtime.snapshot();
+        let dashboard = create_dashboard_state();
+        let agent_settings_store = AgentSettingsStore::load_default();
+        let agent_settings = agent_settings_store.settings().clone();
         let recent_workspaces = RecentWorkspaces::load_default();
 
         let mut app = Self {
             locald: LocaldBridge::new(),
+            agent_settings_store,
+            agent_settings,
             recent_workspaces,
             selected_id: Some(dashboard.selected_task_id.clone()),
-            runtime,
             dashboard,
+            dashboard_in_flight: false,
+            dashboard_loaded: false,
             input_text: String::new(),
             error: None,
             active_tab: DetailTab::Tests,
@@ -182,31 +199,16 @@ impl NexusDesktopApp {
     }
 
     fn dispatch_action(&mut self, action: &str) {
-        let Some(action) = DashboardAction::from_path(action) else {
-            self.error = Some(format!("Unknown local action: {action}"));
+        if self.dashboard_in_flight {
+            self.error = Some("Dashboard state is still syncing.".into());
             return;
-        };
-
-        let action_name = action;
-        let dashboard = self.runtime.dispatch(action);
-        if matches!(action_name, DashboardAction::StartDebug) {
-            self.selected_id = Some("cards".into());
-            self.active_tab = DetailTab::Debug;
-        } else if matches!(
-            action_name,
-            DashboardAction::GenerateTests | DashboardAction::ApplyFix
-        ) {
-            self.selected_id = Some("cards".into());
         }
-        if matches!(
-            action_name,
-            DashboardAction::SyncWorkspace | DashboardAction::RequestReview
-        ) {
-            self.selected_id = Some("cards".into());
-            self.active_tab = DetailTab::Workspace;
+        if !matches!(self.agent.connection, AgentConnectionState::Ready) {
+            self.error = Some("Dashboard backend is not ready yet.".into());
+            return;
         }
-        self.error = None;
-        self.apply_dashboard(dashboard);
+        self.dashboard_in_flight = true;
+        self.locald.dispatch_dashboard_action(action);
     }
 
     fn apply_dashboard(&mut self, dashboard: DashboardState) {
@@ -245,6 +247,14 @@ impl NexusDesktopApp {
             AgentConnectionState::Starting
         };
         self.request_locald_health();
+    }
+
+    fn request_dashboard(&mut self) {
+        if self.dashboard_in_flight {
+            return;
+        }
+        self.dashboard_in_flight = true;
+        self.locald.request_dashboard();
     }
 
     fn request_locald_health(&mut self) {
@@ -323,25 +333,176 @@ impl NexusDesktopApp {
         self.request_current_file_analysis();
     }
 
+    fn persist_agent_settings(&mut self) {
+        if let Err(error) = self.agent_settings_store.save(self.agent_settings.clone()) {
+            self.error = Some(error);
+        }
+    }
+
+    fn provider_enabled(&self, provider: &AgentProvider) -> bool {
+        match provider.kind {
+            AgentProviderKind::Cli => self.agent_settings.allow_cli_provider,
+            AgentProviderKind::Api => self.agent_settings.allow_api_provider,
+        }
+    }
+
     fn ensure_selected_provider(&mut self) {
-        if self.agent.selected_provider_id.is_some() || self.agent.providers.is_empty() {
+        if self.agent.providers.is_empty() {
             return;
+        }
+
+        if let Some(selected_id) = self.agent.selected_provider_id.as_deref() {
+            if self.agent.providers.iter().any(|provider| {
+                provider.id == selected_id && provider.available && self.provider_enabled(provider)
+            }) {
+                return;
+            }
         }
 
         let preferred = self
             .agent
             .providers
             .iter()
-            .find(|provider| provider.id == "cli-local" && provider.available)
+            .find(|provider| {
+                self.agent_settings.selected_provider_id.as_deref() == Some(provider.id.as_str())
+                    && provider.available
+                    && self.provider_enabled(provider)
+            })
+            .or_else(|| {
+                self.agent.providers.iter().find(|provider| {
+                    provider.id == "cli-local"
+                        && provider.available
+                        && self.provider_enabled(provider)
+                })
+            })
             .or_else(|| {
                 self.agent
                     .providers
                     .iter()
-                    .find(|provider| provider.available)
-            })
-            .or_else(|| self.agent.providers.first());
+                    .find(|provider| provider.available && self.provider_enabled(provider))
+            });
 
         self.agent.selected_provider_id = preferred.map(|provider| provider.id.clone());
+        if self.agent.selected_provider_id != self.agent_settings.selected_provider_id {
+            self.agent_settings.selected_provider_id = self.agent.selected_provider_id.clone();
+            self.persist_agent_settings();
+        }
+    }
+
+    fn selected_provider(&self) -> Option<&AgentProvider> {
+        let selected_id = self.agent.selected_provider_id.as_deref()?;
+        self.agent
+            .providers
+            .iter()
+            .find(|provider| provider.id == selected_id)
+    }
+
+    fn current_provider_model(&self, provider: &AgentProvider) -> Option<String> {
+        match provider.kind {
+            AgentProviderKind::Cli => None,
+            AgentProviderKind::Api => {
+                let model = self.agent_settings.api_model.trim();
+                if model.is_empty() {
+                    provider.default_model.clone()
+                } else {
+                    Some(model.into())
+                }
+            }
+        }
+    }
+
+    fn current_provider_config(
+        &self,
+        provider: &AgentProvider,
+    ) -> Option<AgentSessionProviderConfig> {
+        match provider.kind {
+            AgentProviderKind::Cli => {
+                let command = parse_cli_command(&self.agent_settings.cli_command);
+                command.map(|command| AgentSessionProviderConfig {
+                    command: Some(command),
+                    base_url: None,
+                    auth_env: None,
+                    api_key: None,
+                })
+            }
+            AgentProviderKind::Api => {
+                let base_url = self.agent_settings.api_base_url.trim();
+                let auth_env = self.agent_settings.api_auth_env.trim();
+                let api_key = self.agent_settings.api_key.trim();
+
+                let has_any = !base_url.is_empty() || !auth_env.is_empty() || !api_key.is_empty();
+                has_any.then(|| AgentSessionProviderConfig {
+                    command: None,
+                    base_url: (!base_url.is_empty()).then(|| base_url.into()),
+                    auth_env: (!auth_env.is_empty()).then(|| auth_env.into()),
+                    api_key: (!api_key.is_empty()).then(|| api_key.into()),
+                })
+            }
+        }
+    }
+
+    fn request_selected_provider_test(&mut self) {
+        let Some(provider) = self.selected_provider().cloned() else {
+            self.error = Some("No AI provider is selected.".into());
+            return;
+        };
+        self.agent.provider_test_in_flight = true;
+        self.agent.provider_test_result = None;
+        self.locald.test_provider(AgentProviderTestRequest {
+            provider_id: provider.id.clone(),
+            model: self.current_provider_model(&provider),
+            provider_config: self.current_provider_config(&provider),
+        });
+    }
+
+    fn start_session_with_input(&mut self, input: String) {
+        let Some(provider) = self.selected_provider().cloned() else {
+            self.error = Some("No AI provider is available from locald.".into());
+            return;
+        };
+
+        if !provider.available || !self.provider_enabled(&provider) {
+            self.error = Some(format!(
+                "Provider `{}` is currently disabled.",
+                provider.label
+            ));
+            return;
+        }
+
+        self.agent.session_in_flight = true;
+        self.agent.bootstrap_session_input = Some(input.clone());
+        self.locald.create_session(CreateAgentSessionRequest {
+            provider_id: provider.id.clone(),
+            prompt: String::new(),
+            title: Some(summarize_agent_prompt(&input)),
+            cwd: Some(self.agent_cwd()),
+            model: self.current_provider_model(&provider),
+            provider_config: self.current_provider_config(&provider),
+        });
+        self.error = None;
+    }
+
+    fn confirm_or_start_session(&mut self, input: String) {
+        if self.agent_settings.confirm_before_new_session {
+            self.agent.pending_session_input = Some(input);
+        } else {
+            self.start_session_with_input(input);
+        }
+    }
+
+    fn confirm_pending_session_start(&mut self) {
+        if let Some(input) = self.agent.pending_session_input.take() {
+            self.start_session_with_input(input.clone());
+            if !self.agent.session_in_flight {
+                self.input_text = input;
+            }
+        }
+    }
+
+    fn cancel_pending_session_start(&mut self) {
+        if let Some(input) = self.agent.pending_session_input.take() {
+            self.input_text = input;
+        }
     }
 
     fn agent_cwd(&self) -> String {
@@ -378,24 +539,35 @@ impl NexusDesktopApp {
         self.code_intel.analysis_in_flight = false;
     }
 
-    fn switch_workspace(&mut self, workspace_root: PathBuf) {
-        match self.runtime.set_workspace_root(workspace_root) {
-            Ok(dashboard) => {
-                self.apply_dashboard(dashboard);
-                self.remember_current_workspace();
-                self.clear_code_intelligence();
-                self.reset_agent_session();
-                self.agent.restored_session = false;
+    fn handle_dashboard_action_side_effect(&mut self, action: &str) {
+        match action {
+            "start-debug" => {
+                self.selected_id = Some("cards".into());
+                self.active_tab = DetailTab::Debug;
+            }
+            "generate-tests" | "apply-fix" => {
+                self.selected_id = Some("cards".into());
+            }
+            "sync-workspace" | "request-review" => {
+                self.selected_id = Some("cards".into());
                 self.active_tab = DetailTab::Workspace;
-                self.error = None;
-                if matches!(self.agent.connection, AgentConnectionState::Ready) {
-                    self.request_agent_sessions();
-                }
             }
-            Err(error) => {
-                self.error = Some(error);
-            }
+            _ => {}
         }
+    }
+
+    fn switch_workspace(&mut self, workspace_root: PathBuf) {
+        if self.dashboard_in_flight {
+            self.error = Some("Dashboard state is still syncing.".into());
+            return;
+        }
+        if !matches!(self.agent.connection, AgentConnectionState::Ready) {
+            self.error = Some("Dashboard backend is not ready yet.".into());
+            return;
+        }
+        self.dashboard_in_flight = true;
+        self.locald
+            .switch_dashboard_workspace(&workspace_root.display().to_string());
     }
 
     fn open_project_picker(&mut self) {
@@ -463,6 +635,8 @@ impl NexusDesktopApp {
         self.agent.events.clear();
         self.agent.next_event_cursor = 0;
         self.agent.restored_session = true;
+        self.agent.pending_session_input = None;
+        self.agent.bootstrap_session_input = None;
         self.error = None;
     }
 
@@ -479,6 +653,9 @@ impl NexusDesktopApp {
                 match result {
                     Ok(()) => {
                         self.agent.connection = AgentConnectionState::Ready;
+                        if !self.dashboard_loaded {
+                            self.request_dashboard();
+                        }
                         if self.agent.providers.is_empty() {
                             self.request_agent_providers();
                         }
@@ -523,6 +700,56 @@ impl NexusDesktopApp {
                     }
                 }
             }
+            LocaldResponse::Dashboard(result) => {
+                self.dashboard_in_flight = false;
+                match result {
+                    Ok(dashboard) => {
+                        self.apply_dashboard(dashboard);
+                        self.dashboard_loaded = true;
+                        self.remember_current_workspace();
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to load dashboard state: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::DashboardAction(action, result) => {
+                self.dashboard_in_flight = false;
+                match result {
+                    Ok(dashboard) => {
+                        self.apply_dashboard(dashboard);
+                        self.dashboard_loaded = true;
+                        self.handle_dashboard_action_side_effect(&action);
+                        self.remember_current_workspace();
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to update dashboard state: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::DashboardWorkspace(_requested_root, result) => {
+                self.dashboard_in_flight = false;
+                match result {
+                    Ok(dashboard) => {
+                        self.apply_dashboard(dashboard);
+                        self.dashboard_loaded = true;
+                        self.remember_current_workspace();
+                        self.clear_code_intelligence();
+                        self.reset_agent_session();
+                        self.agent.restored_session = false;
+                        self.active_tab = DetailTab::Workspace;
+                        self.error = None;
+                        if matches!(self.agent.connection, AgentConnectionState::Ready) {
+                            self.request_agent_sessions();
+                        }
+                    }
+                    Err(error) => {
+                        self.error = Some(format!("Failed to switch workspace: {error}"));
+                    }
+                }
+            }
             LocaldResponse::Providers(result) => {
                 self.agent.providers_in_flight = false;
                 match result {
@@ -532,6 +759,19 @@ impl NexusDesktopApp {
                     }
                     Err(error) => {
                         self.error = Some(format!("Failed to load AI providers: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::ProviderTest(result) => {
+                self.agent.provider_test_in_flight = false;
+                match result {
+                    Ok(result) => {
+                        self.agent.provider_test_result = Some(result);
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.agent.provider_test_result = None;
+                        self.error = Some(format!("Failed to test AI provider: {error}"));
                     }
                 }
             }
@@ -569,9 +809,40 @@ impl NexusDesktopApp {
                 self.agent.session_in_flight = false;
                 match result {
                     Ok(envelope) => {
+                        let bootstrap_input = self.agent.bootstrap_session_input.clone();
+                        let should_bootstrap_input =
+                            bootstrap_input.as_ref().is_some_and(|input| {
+                                envelope.session.status == AgentSessionStatus::WaitingInput
+                                    && !envelope.events.iter().any(|event| {
+                                        event.kind == AgentEventKind::Input
+                                            && event.text.as_deref() == Some(input.as_str())
+                                    })
+                            });
                         self.apply_agent_envelope(envelope.session, envelope.events);
+                        if should_bootstrap_input {
+                            if let (Some(session_id), Some(input)) = (
+                                self.agent
+                                    .session
+                                    .as_ref()
+                                    .map(|session| session.id.clone()),
+                                bootstrap_input,
+                            ) {
+                                self.agent.session_in_flight = true;
+                                self.locald.send_input(
+                                    &session_id,
+                                    AgentSessionInputRequest { text: input },
+                                );
+                            }
+                        } else {
+                            self.agent.bootstrap_session_input = None;
+                        }
                     }
                     Err(error) => {
+                        if let Some(input) = self.agent.bootstrap_session_input.take() {
+                            if self.input_text.trim().is_empty() {
+                                self.input_text = input;
+                            }
+                        }
                         self.error = Some(format!("Failed to sync AI session: {error}"));
                     }
                 }
@@ -658,6 +929,10 @@ impl NexusDesktopApp {
             return;
         }
 
+        if !self.dashboard_loaded && !self.dashboard_in_flight {
+            self.request_dashboard();
+        }
+
         if self.agent.providers.is_empty() && !self.agent.providers_in_flight {
             self.request_agent_providers();
         }
@@ -733,11 +1008,6 @@ impl NexusDesktopApp {
             return;
         }
 
-        let Some(provider_id) = self.agent.selected_provider_id.clone() else {
-            self.error = Some("No AI provider is available from locald.".into());
-            return;
-        };
-
         if let Some(session_id) = self
             .agent
             .session
@@ -747,20 +1017,15 @@ impl NexusDesktopApp {
             self.agent.session_in_flight = true;
             self.locald
                 .send_input(&session_id, AgentSessionInputRequest { text: input });
+            self.input_text.clear();
         } else {
-            self.agent.session_in_flight = true;
-            self.locald.create_session(CreateAgentSessionRequest {
-                provider_id,
-                prompt: input,
-                title: None,
-                cwd: Some(self.agent_cwd()),
-                model: None,
-                provider_config: None,
-            });
+            self.confirm_or_start_session(input.clone());
+            if self.agent.pending_session_input.is_some() || self.agent.session_in_flight {
+                self.input_text.clear();
+            }
         }
 
         self.error = None;
-        self.input_text.clear();
     }
 
     fn show_top_bar(&mut self, ctx: &Context, state: &DashboardState) {
@@ -1001,6 +1266,7 @@ impl NexusDesktopApp {
 
                         ui.add_space(8.0);
                         panel_card(ui, CARD, Some(BORDER), |ui| {
+                            let mut settings_changed = false;
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(RichText::new("Providers").monospace().color(DIM).strong());
                                 let can_switch = self.agent.session.is_none();
@@ -1031,11 +1297,11 @@ impl NexusDesktopApp {
                                             .monospace()
                                             .color(if selected { tone } else { DIM }),
                                         )
-                                        .fill(if selected {
-                                            tint(tone, 0.12)
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
+                                            .fill(if selected {
+                                                tint(tone, 0.12)
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
                                         .stroke(Stroke::new(
                                             1.0,
                                             if selected { tone } else { BORDER },
@@ -1043,15 +1309,194 @@ impl NexusDesktopApp {
                                         .rounding(Rounding::same(8.0));
 
                                         if ui
-                                            .add_enabled(can_switch && provider.available, button)
+                                            .add_enabled(
+                                                can_switch
+                                                    && provider.available
+                                                    && self.provider_enabled(provider),
+                                                button,
+                                            )
                                             .clicked()
                                         {
-                                            self.agent.selected_provider_id =
+                                            self.agent.selected_provider_id = Some(provider.id.clone());
+                                            self.agent_settings.selected_provider_id =
                                                 Some(provider.id.clone());
+                                            settings_changed = true;
                                         }
                                     }
                                 }
                             });
+                            if self.agent.session.is_some() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Provider changes apply to the next session.")
+                                        .monospace()
+                                        .color(DIM),
+                                );
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                settings_changed |= ui
+                                    .checkbox(
+                                        &mut self.agent_settings.allow_cli_provider,
+                                        "Allow local CLI",
+                                    )
+                                    .changed();
+                                settings_changed |= ui
+                                    .checkbox(
+                                        &mut self.agent_settings.allow_api_provider,
+                                        "Allow remote API",
+                                    )
+                                    .changed();
+                                settings_changed |= ui
+                                    .checkbox(
+                                        &mut self.agent_settings.confirm_before_new_session,
+                                        "Confirm before new session",
+                                    )
+                                    .changed();
+                            });
+
+                            if let Some(provider) = self.selected_provider().cloned() {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new(format!("Active Provider · {}", provider.label))
+                                        .monospace()
+                                        .color(MUTED),
+                                );
+                                ui.add_space(6.0);
+                                match provider.kind {
+                                    AgentProviderKind::Cli => {
+                                        ui.label(
+                                            RichText::new("Command")
+                                                .monospace()
+                                                .color(DIM),
+                                        );
+                                        settings_changed |= ui
+                                            .add(
+                                                TextEdit::singleline(
+                                                    &mut self.agent_settings.cli_command,
+                                                )
+                                                .hint_text(
+                                                    provider
+                                                        .command
+                                                        .as_ref()
+                                                        .map(|command| command.join(" "))
+                                                        .unwrap_or_else(|| "codex".into()),
+                                                )
+                                                .font(FontId::monospace(13.0))
+                                                .desired_width(f32::INFINITY),
+                                            )
+                                            .changed();
+                                    }
+                                    AgentProviderKind::Api => {
+                                        ui.label(RichText::new("Model").monospace().color(DIM));
+                                        settings_changed |= ui
+                                            .add(
+                                                TextEdit::singleline(
+                                                    &mut self.agent_settings.api_model,
+                                                )
+                                                .hint_text(
+                                                    provider
+                                                        .default_model
+                                                        .clone()
+                                                        .unwrap_or_else(|| "gpt-5.1".into()),
+                                                )
+                                                .font(FontId::monospace(13.0))
+                                                .desired_width(f32::INFINITY),
+                                            )
+                                            .changed();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Base URL")
+                                                .monospace()
+                                                .color(DIM),
+                                        );
+                                        settings_changed |= ui
+                                            .add(
+                                                TextEdit::singleline(
+                                                    &mut self.agent_settings.api_base_url,
+                                                )
+                                                .font(FontId::monospace(13.0))
+                                                .desired_width(f32::INFINITY),
+                                            )
+                                            .changed();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Auth Env")
+                                                .monospace()
+                                                .color(DIM),
+                                        );
+                                        settings_changed |= ui
+                                            .add(
+                                                TextEdit::singleline(
+                                                    &mut self.agent_settings.api_auth_env,
+                                                )
+                                                .font(FontId::monospace(13.0))
+                                                .desired_width(f32::INFINITY),
+                                            )
+                                            .changed();
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("API Key · System Keychain")
+                                                .monospace()
+                                                .color(DIM),
+                                        );
+                                        settings_changed |= ui
+                                            .add(
+                                                TextEdit::singleline(
+                                                    &mut self.agent_settings.api_key,
+                                                )
+                                                .password(true)
+                                                .hint_text("Saved in Keychain; leave empty to use Auth Env")
+                                                .font(FontId::monospace(13.0))
+                                                .desired_width(f32::INFINITY),
+                                            )
+                                            .changed();
+                                    }
+                                }
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !self.agent.provider_test_in_flight,
+                                            chip_button("Test Provider", BLUE),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.request_selected_provider_test();
+                                    }
+                                    if self.agent.provider_test_in_flight {
+                                        chip(ui, "testing", GOLD);
+                                    } else if let Some(result) =
+                                        self.agent.provider_test_result.as_ref()
+                                    {
+                                        chip(
+                                            ui,
+                                            if result.ok { "ready" } else { "failed" },
+                                            if result.ok { LIME } else { ROSE },
+                                        );
+                                    }
+                                });
+
+                                if let Some(result) = self.agent.provider_test_result.as_ref() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(&result.summary)
+                                            .monospace()
+                                            .color(if result.ok { LIME } else { ROSE }),
+                                    );
+                                    if let Some(detail) = &result.detail {
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(detail).monospace().color(DIM));
+                                    }
+                                }
+                            }
+
+                            if settings_changed {
+                                self.persist_agent_settings();
+                                self.ensure_selected_provider();
+                            }
                         });
 
                         ui.add_space(8.0);
@@ -1098,6 +1543,28 @@ impl NexusDesktopApp {
                                     .monospace()
                                     .color(DIM),
                                 );
+                                if let Some(pending) = self.agent.pending_session_input.clone() {
+                                    ui.add_space(10.0);
+                                    panel_card(ui, tint(BLUE, 0.08), Some(tint(BLUE, 0.20)), |ui| {
+                                        ui.label(
+                                            RichText::new("Pending Session Start")
+                                                .monospace()
+                                                .color(BLUE)
+                                                .strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(pending).monospace().color(SOFT));
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.add(chip_button("Start Session", CYAN)).clicked() {
+                                                self.confirm_pending_session_start();
+                                            }
+                                            if ui.add(chip_button("Cancel", MUTED)).clicked() {
+                                                self.cancel_pending_session_start();
+                                            }
+                                        });
+                                    });
+                                }
                             }
                         });
 
@@ -1156,10 +1623,15 @@ impl NexusDesktopApp {
     }
 
     fn show_prompt_bar(&mut self, ctx: &Context) {
+        let provider_ready = self
+            .selected_provider()
+            .map(|provider| provider.available && self.provider_enabled(provider))
+            .unwrap_or(false);
         let send_enabled = matches!(self.agent.connection, AgentConnectionState::Ready)
             && !self.input_text.trim().is_empty()
             && !self.agent.session_in_flight
             && !self.agent.events_in_flight
+            && (self.agent.session.is_some() || provider_ready)
             && !self
                 .agent
                 .session
@@ -3665,6 +4137,29 @@ fn parse_hex(value: &str) -> Option<Color32> {
     let g = u8::from_str_radix(&value[2..4], 16).ok()?;
     let b = u8::from_str_radix(&value[4..6], 16).ok()?;
     Some(Color32::from_rgb(r, g, b))
+}
+
+fn parse_cli_command(raw: &str) -> Option<Vec<String>> {
+    let command = raw
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.to_owned())
+        .collect::<Vec<_>>();
+    (!command.is_empty()).then_some(command)
+}
+
+fn summarize_agent_prompt(prompt: &str) -> String {
+    let first_line = prompt.lines().next().unwrap_or("Agent session").trim();
+    let mut summary = first_line.chars().take(48).collect::<String>();
+    if first_line.chars().count() > 48 {
+        summary.push('…');
+    }
+    if summary.is_empty() {
+        "Agent session".into()
+    } else {
+        summary
+    }
 }
 
 fn same_workspace_path(left: &str, right: &str) -> bool {

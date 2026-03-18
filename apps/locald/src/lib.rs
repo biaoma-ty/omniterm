@@ -2,6 +2,7 @@ mod agent;
 mod lsp;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use agent::AgentService;
@@ -10,8 +11,9 @@ use axum::http::{Method, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use dashboard_contracts::{
-    AgentEventsEnvelope, AgentProvidersEnvelope, AgentSessionEnvelope, AgentSessionInputRequest,
-    AgentSessionsEnvelope, CreateAgentSessionRequest, DashboardEnvelope, DashboardState,
+    AgentEventsEnvelope, AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope,
+    AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionsEnvelope,
+    CreateAgentSessionRequest, DashboardEnvelope, DashboardState, DashboardWorkspaceRequest,
     LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspServersEnvelope,
 };
 use dashboard_runtime::{DashboardAction, RuntimeStore};
@@ -28,8 +30,14 @@ struct AppState {
 
 impl AppState {
     fn new() -> Self {
+        Self::with_runtime_root(None)
+    }
+
+    fn with_runtime_root(workspace_root: Option<PathBuf>) -> Self {
         Self {
-            runtime: Some(Arc::new(RwLock::new(RuntimeStore::new()))),
+            runtime: Some(Arc::new(RwLock::new(RuntimeStore::with_workspace_root(
+                workspace_root,
+            )))),
             agent_service: AgentService::new(),
             lsp_service: LspService::new(),
         }
@@ -65,6 +73,7 @@ fn base_router() -> Router<AppState> {
     Router::new()
         .route("/health", get(health))
         .route("/api/agent/providers", get(list_agent_providers))
+        .route("/api/agent/providers/test", post(test_agent_provider))
         .route(
             "/api/agent/sessions",
             get(list_agent_sessions).post(create_agent_session),
@@ -96,11 +105,20 @@ pub fn build_app() -> Router {
     base_router()
         .route("/api/dashboard", get(get_dashboard))
         .route("/api/dashboard/actions/{action}", post(dispatch_action))
+        .route("/api/dashboard/workspace", post(set_dashboard_workspace))
         .with_state(AppState::new())
 }
 
 pub fn build_test_app() -> Router {
     base_router().with_state(AppState::api_only())
+}
+
+pub fn build_runtime_test_app(workspace_root: Option<PathBuf>) -> Router {
+    base_router()
+        .route("/api/dashboard", get(get_dashboard))
+        .route("/api/dashboard/actions/{action}", post(dispatch_action))
+        .route("/api/dashboard/workspace", post(set_dashboard_workspace))
+        .with_state(AppState::with_runtime_root(workspace_root))
 }
 
 pub async fn serve() -> Result<(), Box<dyn std::error::Error>> {
@@ -169,8 +187,36 @@ async fn dispatch_action(
     Ok(Json(DashboardEnvelope { state: next }))
 }
 
+async fn set_dashboard_workspace(
+    State(state): State<AppState>,
+    Json(request): Json<DashboardWorkspaceRequest>,
+) -> Result<Json<DashboardEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let next = state
+        .runtime
+        .as_ref()
+        .expect("dashboard runtime is only available on the full locald app")
+        .write()
+        .expect("dashboard state lock poisoned")
+        .set_workspace_root(request.root)
+        .map_err(invalid_request)?;
+
+    Ok(Json(DashboardEnvelope { state: next }))
+}
+
 async fn list_agent_providers(State(state): State<AppState>) -> Json<AgentProvidersEnvelope> {
     Json(state.agent_service.list_providers())
+}
+
+async fn test_agent_provider(
+    State(state): State<AppState>,
+    Json(request): Json<AgentProviderTestRequest>,
+) -> Result<Json<AgentProviderTestResult>, (StatusCode, Json<ErrorResponse>)> {
+    let result = state
+        .agent_service
+        .test_provider(request)
+        .map_err(invalid_request)?;
+
+    Ok(Json(result))
 }
 
 async fn list_agent_sessions(State(state): State<AppState>) -> Json<AgentSessionsEnvelope> {
