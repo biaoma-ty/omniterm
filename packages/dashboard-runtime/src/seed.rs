@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use dashboard_contracts::{
     CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary, DashboardConnection,
     DashboardState, DashboardSummary, DashboardTask, DashboardTest, DebugConsoleLine, DebugFrame,
@@ -8,6 +10,10 @@ use dashboard_contracts::{
 };
 
 pub fn create_dashboard_state() -> DashboardState {
+    create_dashboard_state_for_workspace(None)
+}
+
+pub fn create_dashboard_state_for_workspace(workspace_root: Option<&Path>) -> DashboardState {
     let mut state = DashboardState {
         product_name: "NEXUS".into(),
         badge_label: "TEST + DEBUG".into(),
@@ -26,7 +32,7 @@ pub fn create_dashboard_state() -> DashboardState {
         selected_task_id: "cards".into(),
         tasks: build_tasks(),
         connections: build_connections(),
-        detail: build_detail(),
+        detail: build_detail(workspace_root),
     };
 
     crate::workspace::hydrate_dashboard_state(&mut state);
@@ -378,7 +384,7 @@ fn connection(from: &str, to: &str, state: &str) -> DashboardConnection {
     }
 }
 
-fn build_detail() -> DetailPanelState {
+fn build_detail(workspace_root: Option<&Path>) -> DetailPanelState {
     DetailPanelState {
         title: "Metric Cards".into(),
         branch: "feat/metric-cards".into(),
@@ -400,7 +406,7 @@ fn build_detail() -> DetailPanelState {
         reviewer: "Sonnet".into(),
         reviews: build_reviews(),
         pipeline: build_pipeline(),
-        workspace: build_workspace(),
+        workspace: build_workspace(workspace_root),
     }
 }
 
@@ -918,11 +924,21 @@ fn build_pipeline() -> PipelineSummary {
     }
 }
 
-fn build_workspace() -> WorkspaceOpsState {
+fn build_workspace(workspace_root: Option<&Path>) -> WorkspaceOpsState {
+    let default_root = workspace_root
+        .map(|root| root.display().to_string())
+        .unwrap_or_else(|| "~/Develop/Source/Learn/Agents/omniterm".into());
+    let default_name = workspace_root
+        .and_then(|root| root.file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("omniterm")
+        .to_string();
+
     WorkspaceOpsState {
         repository: WorkspaceRepository {
-            name: "omniterm".into(),
-            root: "~/Develop/Source/Learn/Agents/omniterm".into(),
+            name: default_name,
+            root: default_root,
             remote: "github.com/biaoma-ty/omniterm".into(),
             current_branch: "feat/metric-cards".into(),
             version: "0.14.0-alpha.3".into(),

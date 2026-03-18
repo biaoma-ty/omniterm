@@ -1,5 +1,8 @@
+use std::path::PathBuf;
+
 use crate::{
-    create_dashboard_state, hydrate_dashboard_state, refresh_derived_state, run_local_checks,
+    create_dashboard_state_for_workspace, hydrate_dashboard_state, refresh_derived_state,
+    run_local_checks,
 };
 use dashboard_contracts::DashboardState;
 
@@ -33,7 +36,9 @@ impl DashboardAction {
 
 pub fn reduce_dashboard_state(state: &DashboardState, action: DashboardAction) -> DashboardState {
     match action {
-        DashboardAction::Reset => create_dashboard_state(),
+        DashboardAction::Reset => {
+            create_dashboard_state_for_workspace(active_workspace_root(state).as_deref())
+        }
         DashboardAction::GenerateTests => {
             let mut next = state.clone();
             hydrate_dashboard_state(&mut next);
@@ -72,4 +77,13 @@ fn request_review(state: &DashboardState) -> DashboardState {
     hydrate_dashboard_state(&mut next);
     refresh_derived_state(&mut next);
     next
+}
+
+fn active_workspace_root(state: &DashboardState) -> Option<PathBuf> {
+    let root = state.detail.workspace.repository.root.trim();
+    if root.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(root))
+    }
 }

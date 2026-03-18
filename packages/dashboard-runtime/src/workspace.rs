@@ -187,7 +187,7 @@ fn preserve_check_suite(detail: &DetailPanelState) -> Option<StoredCheckSuite> {
 }
 
 fn collect_workspace_snapshot(seed: &WorkspaceOpsState) -> Result<WorkspaceSnapshot, String> {
-    let root = git_root().ok_or_else(|| "git unavailable".to_string())?;
+    let root = git_root(seed).ok_or_else(|| "git unavailable".to_string())?;
     let status = git_status(&root)?;
     let workspace = collect_workspace_state(seed, &root, &status);
 
@@ -1372,8 +1372,12 @@ fn push_unique(values: &mut Vec<String>, value: String) {
     }
 }
 
-fn git_root() -> Option<PathBuf> {
-    let cwd = env::current_dir().ok()?;
+fn git_root(seed: &WorkspaceOpsState) -> Option<PathBuf> {
+    let cwd = if seed.repository.root.trim().is_empty() {
+        env::current_dir().ok()?
+    } else {
+        PathBuf::from(seed.repository.root.trim())
+    };
     let output = run_command(&cwd, "git", &["rev-parse", "--show-toplevel"]).ok()?;
     Some(PathBuf::from(output))
 }

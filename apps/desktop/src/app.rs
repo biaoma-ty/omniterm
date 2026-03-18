@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::locald::{LocaldBridge, LocaldResponse};
+use crate::workspaces::RecentWorkspaces;
 use dashboard_contracts::{
     AgentEvent, AgentEventKind, AgentProvider, AgentSession, AgentSessionInputRequest,
     AgentSessionStatus, CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary,
@@ -18,6 +19,7 @@ use eframe::egui::{
     Frame, Id, Layout, Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, SidePanel,
     Stroke, TextEdit, TopBottomPanel, Ui, Vec2, ViewportCommand,
 };
+use rfd::FileDialog;
 
 use dashboard_runtime::{DashboardAction, RuntimeStore};
 
@@ -137,6 +139,7 @@ struct CodeIntelligenceState {
 pub struct NexusDesktopApp {
     runtime: RuntimeStore,
     locald: LocaldBridge,
+    recent_workspaces: RecentWorkspaces,
     dashboard: DashboardState,
     selected_id: Option<String>,
     input_text: String,
@@ -155,9 +158,11 @@ impl NexusDesktopApp {
 
         let runtime = RuntimeStore::new();
         let dashboard = runtime.snapshot();
+        let recent_workspaces = RecentWorkspaces::load_default();
 
         let mut app = Self {
             locald: LocaldBridge::new(),
+            recent_workspaces,
             selected_id: Some(dashboard.selected_task_id.clone()),
             runtime,
             dashboard,
@@ -171,6 +176,7 @@ impl NexusDesktopApp {
             code_intel: CodeIntelligenceState::default(),
         };
         app.apply_dashboard(app.dashboard.clone());
+        app.remember_current_workspace();
         app.bootstrap_agent_backend();
         app
     }
@@ -349,6 +355,70 @@ impl NexusDesktopApp {
         }
     }
 
+    fn current_workspace_root(&self) -> Option<PathBuf> {
+        let root = self.dashboard.detail.workspace.repository.root.trim();
+        if root.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(root))
+        }
+    }
+
+    fn remember_current_workspace(&mut self) {
+        if let Some(root) = self.current_workspace_root() {
+            if let Err(error) = self.recent_workspaces.remember(&root) {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn clear_code_intelligence(&mut self) {
+        self.code_intel.analysis = None;
+        self.code_intel.analysis_target = None;
+        self.code_intel.analysis_in_flight = false;
+    }
+
+    fn switch_workspace(&mut self, workspace_root: PathBuf) {
+        match self.runtime.set_workspace_root(workspace_root) {
+            Ok(dashboard) => {
+                self.apply_dashboard(dashboard);
+                self.remember_current_workspace();
+                self.clear_code_intelligence();
+                self.reset_agent_session();
+                self.agent.restored_session = false;
+                self.active_tab = DetailTab::Workspace;
+                self.error = None;
+                if matches!(self.agent.connection, AgentConnectionState::Ready) {
+                    self.request_agent_sessions();
+                }
+            }
+            Err(error) => {
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn open_project_picker(&mut self) {
+        let mut dialog = FileDialog::new();
+        if let Some(root) = self.current_workspace_root() {
+            dialog = dialog.set_directory(root);
+        }
+
+        if let Some(workspace_root) = dialog.pick_folder() {
+            self.switch_workspace(workspace_root);
+        }
+    }
+
+    fn switch_to_recent_workspace(&mut self, workspace_root: &str) {
+        self.switch_workspace(PathBuf::from(workspace_root));
+    }
+
+    fn clear_recent_workspaces(&mut self) {
+        if let Err(error) = self.recent_workspaces.clear() {
+            self.error = Some(error);
+        }
+    }
+
     fn current_code_analysis_target(&self) -> Option<(String, String)> {
         let root = self.dashboard.detail.workspace.repository.root.trim();
         let relative = self.dashboard.detail.code_file.trim();
@@ -471,9 +541,21 @@ impl NexusDesktopApp {
                 match result {
                     Ok(envelope) => {
                         if self.agent.session.is_none() {
-                            if let Some(session) = envelope.sessions.iter().max_by_key(|session| {
-                                session.updated_at.parse::<u64>().unwrap_or(0)
-                            }) {
+                            let current_cwd = self.agent_cwd();
+                            let preferred = envelope
+                                .sessions
+                                .iter()
+                                .filter(|session| same_workspace_path(&session.cwd, &current_cwd))
+                                .max_by_key(|session| {
+                                    session.updated_at.parse::<u64>().unwrap_or(0)
+                                })
+                                .or_else(|| {
+                                    envelope.sessions.iter().max_by_key(|session| {
+                                        session.updated_at.parse::<u64>().unwrap_or(0)
+                                    })
+                                });
+
+                            if let Some(session) = preferred {
                                 self.request_agent_session(&session.id);
                             }
                         }
@@ -715,10 +797,76 @@ impl NexusDesktopApp {
                             .color(TEXT),
                     );
                     chip(ui, &state.badge_label, CYAN);
+                    if ui.add(chip_button("Open Project…", BLUE)).clicked() {
+                        self.open_project_picker();
+                    }
+                    ui.menu_button(
+                        RichText::new(format!("⑂ {}", state.detail.workspace.repository.name))
+                            .monospace()
+                            .color(SOFT),
+                        |ui| {
+                            ui.set_min_width(420.0);
+                            ui.label(
+                                RichText::new(&state.detail.workspace.repository.root)
+                                    .monospace()
+                                    .color(DIM),
+                            );
+                            ui.add_space(6.0);
+                            if ui.add(chip_button("Open Project…", BLUE)).clicked() {
+                                self.open_project_picker();
+                                ui.close_menu();
+                            }
+                            if ui.add(chip_button("↺ Refresh Workspace", CYAN)).clicked() {
+                                self.dispatch_action("sync-workspace");
+                                ui.close_menu();
+                            }
+                            if !self.recent_workspaces.entries().is_empty() {
+                                ui.separator();
+                                ui.label(
+                                    RichText::new("Recent Workspaces").monospace().color(MUTED),
+                                );
+                                let current_root = self
+                                    .current_workspace_root()
+                                    .map(|path| path.display().to_string());
+                                for workspace_root in self.recent_workspaces.entries().to_vec() {
+                                    let is_current =
+                                        current_root.as_deref().is_some_and(|current| {
+                                            same_workspace_path(current, &workspace_root)
+                                        });
+                                    let label = if is_current {
+                                        format!("✓ {workspace_root}")
+                                    } else {
+                                        workspace_root.clone()
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !is_current,
+                                            Button::new(
+                                                RichText::new(label)
+                                                    .monospace()
+                                                    .color(if is_current { CYAN } else { SOFT }),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::new(1.0, BORDER)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.switch_to_recent_workspace(&workspace_root);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.add_space(4.0);
+                                if ui.add(chip_button("Clear Recent", MUTED)).clicked() {
+                                    self.clear_recent_workspaces();
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
 
                     ui.add_space(16.0);
                     let summary_rect = panel_card(ui, CARD, Some(BORDER), |ui| {
-                        ui.set_min_width(470.0);
+                        ui.set_min_width(360.0);
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!("{} done", state.summary.done)).color(CYAN),
@@ -2296,6 +2444,62 @@ impl NexusDesktopApp {
         ui.add_space(8.0);
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Workspace Switcher")
+                        .monospace()
+                        .strong()
+                        .color(DIM),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(chip_button("Open Project…", BLUE)).clicked() {
+                        self.open_project_picker();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if self.recent_workspaces.entries().is_empty() {
+                ui.label(
+                    RichText::new("No recent workspaces yet.")
+                        .monospace()
+                        .color(DIM),
+                );
+            } else {
+                let current_root = self
+                    .current_workspace_root()
+                    .map(|path| path.display().to_string());
+                for workspace_root in self.recent_workspaces.entries().to_vec() {
+                    let is_current = current_root
+                        .as_deref()
+                        .is_some_and(|current| same_workspace_path(current, &workspace_root));
+                    panel_card(ui, tint(CYAN, 0.03), Some(BORDER), |ui| {
+                        ui.horizontal(|ui| {
+                            chip(
+                                ui,
+                                if is_current { "current" } else { "recent" },
+                                if is_current { CYAN } else { BLUE },
+                            );
+                            ui.label(RichText::new(&workspace_root).monospace().color(SOFT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(!is_current, chip_button("Switch", CYAN))
+                                    .clicked()
+                                {
+                                    self.switch_to_recent_workspace(&workspace_root);
+                                }
+                            });
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+                if ui.add(chip_button("Clear Recent", MUTED)).clicked() {
+                    self.clear_recent_workspaces();
+                }
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.horizontal(|ui| {
                 ui.label(RichText::new("Milestones").monospace().strong().color(DIM));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(chip_button("▶ Run Checks", LIME)).clicked() {
@@ -3461,4 +3665,15 @@ fn parse_hex(value: &str) -> Option<Color32> {
     let g = u8::from_str_radix(&value[2..4], 16).ok()?;
     let b = u8::from_str_radix(&value[4..6], 16).ok()?;
     Some(Color32::from_rgb(r, g, b))
+}
+
+fn same_workspace_path(left: &str, right: &str) -> bool {
+    let left_path = Path::new(left);
+    let right_path = Path::new(right);
+
+    if let (Ok(left), Ok(right)) = (left_path.canonicalize(), right_path.canonicalize()) {
+        left == right
+    } else {
+        left_path == right_path
+    }
 }
