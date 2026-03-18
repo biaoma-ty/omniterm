@@ -4,18 +4,18 @@ Chinese version: [architecture.zh-CN.md](./architecture.zh-CN.md)
 
 ## 1. Current Architecture
 
-The repository now runs by default as a single local desktop process:
+The repository now runs by default as one local Rust system split into two cooperating processes:
 
-- `apps/desktop`: native desktop shell built with `egui` and `eframe`
-- `packages/dashboard-runtime`: embedded runtime store, seed state, and reducers
-- `packages/dashboard-contracts`: shared models for tasks, tests, coverage, debug, and review state
+- `apps/desktop`: native operator surface built with `egui` and `eframe`
+- `apps/locald`: local broker for dashboard snapshots, workspace collection, agent sessions, and Rust LSP
+- `packages/dashboard-runtime`: authoritative runtime state and reducers behind the broker
+- `packages/dashboard-contracts`: shared models for dashboard, workspace, LSP, and agent traffic
 
-Legacy reference surfaces still exist for compatibility and migration experiments:
+Archived reference surfaces still exist, but they are no longer part of the default scripts or default architecture:
 
-- `apps/locald`: optional HTTP wrapper around the same runtime
-- `apps/api`: older Node/Fastify backend
-- `apps/web`: older Rust web prototype
-- `apps/cli`: minimal CLI surface
+- `apps/api`: older Node/Fastify dashboard backend
+- `apps/web`: older Rust web dashboard prototype
+- `apps/cli`: older concept CLI
 
 ## 2. System Layers
 
@@ -28,55 +28,64 @@ Responsibilities:
 - keep execution inspectable in one native window
 - own the operator-facing interaction model
 
-### 2.2 Embedded Runtime
+### 2.2 Local Broker
+
+Responsibilities:
+
+- expose one local HTTP boundary for desktop, agent, and LSP traffic
+- own provider/session orchestration for CLI and API-backed agents
+- bridge live repository data into runtime and desktop
+- keep optional wrappers off the desktop hot path
+
+### 2.3 Runtime Layer
 
 Responsibilities:
 
 - own the authoritative dashboard state
 - reduce action dispatches into next-state transitions
-- keep the prototype deterministic and local-first
+- collect workspace state from git, gh, and other local signals
 - provide one place to evolve from mock flow to real execution
 
-### 2.3 Shared Contract Layer
+### 2.4 Shared Contract Layer
 
 Responsibilities:
 
-- define task, test, coverage, debug, review, and pipeline models
+- define task, workspace, LSP, review, and agent models
 - keep UI and runtime in sync without ad hoc glue structs
-- preserve a stable boundary for optional wrappers such as `apps/locald`
+- preserve a stable boundary between desktop and locald
 
 ## 3. Runtime Flow
 
 ```text
 Desktop UI event
-  -> dispatch(action)
-  -> embedded runtime reduces state
-  -> runtime returns next snapshot
+  -> locald HTTP endpoint
+  -> runtime / agent / LSP handler
+  -> locald returns next snapshot or event batch
   -> desktop re-renders
 ```
 
-If `apps/locald` is run explicitly, it just forwards HTTP requests into the same runtime store.
+Dashboard mutations still reduce through `packages/dashboard-runtime`, but desktop no longer talks to that store directly.
 
 ## 4. Current Storage Model
 
-State is currently in-memory only, inside the desktop process.
+State is currently in-memory inside `apps/locald`.
 
 Implications:
 
-- restarting the desktop app resets the dashboard state
+- restarting `apps/locald` resets the dashboard and session state
 - no event log yet
 - no persistent memory yet
 
 This is acceptable for the current prototype stage, but not for a durable local agent runtime.
 
-## 5. Why Single Process
+## 5. Why One Local Broker
 
-Single-process is the default because:
+This architecture keeps one local broker because:
 
-- the current runtime is still lightweight and synchronous
-- removing local HTTP and daemon orchestration cuts unnecessary complexity
-- shell, PTY, and repository signals will eventually live close to the native process anyway
-- one process is easier to inspect, package, and reason about during prototype iteration
+- desktop, agent, and LSP traffic now need one shared coordination point
+- it keeps provider execution and approval logic out of the UI thread
+- repository and language-server signals are easier to normalize once
+- the system is still local-first without introducing a remote control plane
 
 ## 6. Recommended Next Modules
 
@@ -96,14 +105,14 @@ The current architecture is still a UI-driven prototype. The long-term target sh
 3. Durable memory and event log as first-class system components
 4. Real shell, repository, and policy integrations replacing mock workflow transitions
 
-Optional wrappers such as local HTTP or CLI should remain secondary surfaces, not the primary architecture.
+Archived wrappers such as the Node API, web prototype, or concept CLI should remain secondary reference surfaces, not the primary architecture.
 
 ## 8. Monorepo Rationale
 
 Monorepo keeps the following in one place:
 
 - shared contracts
-- embedded runtime logic
+- local broker and runtime logic
 - desktop iteration speed
-- legacy wrapper experiments
+- archived wrapper experiments
 - future memory and policy modules

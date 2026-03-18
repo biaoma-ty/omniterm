@@ -4,7 +4,7 @@ Chinese version: [README.zh-CN.md](./README.zh-CN.md)
 
 ```text
 local-first ai dev workbench
-single rust desktop shell + embedded runtime
+rust desktop shell + local broker + runtime
 prototype repo, not production software
 ```
 
@@ -20,38 +20,40 @@ This repo is an experiment in collapsing that loop into one local system.
 
 ## Current Shape
 
-The repository currently has one real default path:
+The repository currently has one real local path:
 
 - `apps/desktop`
   Rust native desktop app built with `egui` + `eframe`
-- `packages/dashboard-runtime`
-  embedded in-process runtime store, seed data, and reducers
-- `packages/dashboard-contracts`
-  shared Rust models for UI and runtime state
-
-The repository also keeps older reference surfaces:
-
 - `apps/locald`
-  legacy HTTP wrapper around the same runtime
+  local broker for dashboard state, agent sessions, workspace signals, and LSP
+- `packages/dashboard-runtime`
+  authoritative runtime state, workspace collection, and action reducers
+- `packages/dashboard-contracts`
+  shared Rust models for desktop, locald, and runtime state
+
+The repository also keeps archived reference surfaces:
+
 - `apps/api`
-  legacy Node/Fastify backend
+  archived Node/Fastify dashboard prototype
 - `apps/web`
-  legacy Rust web prototype
+  archived Rust web dashboard prototype
 - `apps/cli`
-  minimal CLI prototype
+  archived concept CLI
 
 ## Runtime Contract
 
-The default runtime contract is in-process and action-driven:
+The default local contract now flows through `apps/locald`:
+
+```text
+desktop -> locald -> runtime
+```
+
+State transitions inside the runtime remain action-driven:
 
 ```text
 snapshot()
 dispatch(action)
-```
 
-Current actions:
-
-```text
 generate-tests
 start-debug
 stop-debug
@@ -60,19 +62,19 @@ apply-fix
 reset
 ```
 
-If you explicitly run `apps/locald`, it exposes the same state machine over local HTTP for compatibility experiments.
+`apps/locald` also owns the live agent session and Rust LSP endpoints used by the current desktop app.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     User["user"] --> Desktop["apps/desktop"]
-    Desktop --> Runtime["packages/dashboard-runtime"]
+    Desktop --> Locald["apps/locald"]
+    Locald --> Runtime["packages/dashboard-runtime"]
     Runtime --> Contracts["packages/dashboard-contracts"]
-    Locald["apps/locald (legacy)"] -. wraps .-> Runtime
-    Desktop -. reference .-> Web["apps/web"]
-    Desktop -. reference .-> CLI["apps/cli"]
-    Locald -. reference .-> API["apps/api"]
+    Desktop -. archived .-> Web["apps/web"]
+    Desktop -. archived .-> CLI["apps/cli"]
+    Locald -. archived .-> API["apps/api"]
 ```
 
 ## Repo Map
@@ -80,11 +82,11 @@ flowchart LR
 ```text
 omniterm/
 ├── apps/
-│   ├── api/                   # legacy Node API
-│   ├── cli/                   # minimal CLI prototype
+│   ├── api/                   # archived Node API
+│   ├── cli/                   # archived CLI prototype
 │   ├── desktop/               # native desktop app
-│   ├── locald/                # legacy HTTP wrapper
-│   └── web/                   # legacy Rust web frontend
+│   ├── locald/                # local broker for desktop/runtime/agent/LSP
+│   └── web/                   # archived Rust web frontend
 ├── packages/
 │   ├── core/                  # TS product/domain package
 │   ├── dashboard-contracts/   # shared Rust contract crate
@@ -121,25 +123,34 @@ pnpm dev
 That starts:
 
 - `apps/desktop` as the native desktop app
-- the embedded runtime inside the same process
+- `apps/locald` as the local broker started on demand by desktop
 
-`pnpm` is only needed for legacy JS packages and repo-wide verification scripts.
+`pnpm` is only needed for monorepo shortcuts and the archived JS surfaces.
 
 Useful commands:
 
 ```bash
-cargo run -p omniterm-desktop                     # pure Rust default path
-cargo run --manifest-path apps/locald/Cargo.toml # legacy HTTP wrapper
-pnpm dev            # desktop app with embedded runtime
+cargo run -p omniterm-desktop                     # default desktop path
+cargo run --manifest-path apps/locald/Cargo.toml # local broker only
+pnpm dev            # desktop app
 pnpm dev:desktop    # same as pnpm dev
-pnpm dev:local      # legacy local daemon wrapper
-pnpm dev:cli        # CLI prototype
-pnpm dev:api        # Node API reference
-pnpm build          # core + Rust workspace + cli
-pnpm typecheck      # TS + cargo check --workspace
+pnpm dev:local      # local broker only
+pnpm build          # Rust workspace release build
+pnpm typecheck      # cargo check --workspace
 pnpm start          # desktop app (release)
 pnpm start:desktop  # desktop app (release)
-pnpm start:local    # legacy daemon wrapper (release)
+pnpm start:local    # local broker (release)
+```
+
+Archived reference surface commands:
+
+```bash
+pnpm build:legacy         # legacy TS packages
+pnpm dev:legacy:cli       # archived CLI prototype
+pnpm dev:legacy:api       # archived Node API prototype
+pnpm start:legacy:cli     # archived CLI prototype (release)
+pnpm start:legacy:api     # archived Node API prototype
+pnpm typecheck:legacy     # legacy TS verification
 ```
 
 ## What Is Real vs Fake
@@ -147,18 +158,18 @@ pnpm start:local    # legacy daemon wrapper (release)
 Real:
 
 - native Rust desktop app
-- embedded Rust runtime
+- local Rust broker for dashboard, agent, and LSP traffic
+- live workspace state from git / gh / rust-analyzer
 - shared Rust contract layer
-- end-to-end local state transitions
+- end-to-end local state transitions with approval-gated agent runs
 
 Still fake / incomplete:
 
-- persistent storage
-- real shell / PTY execution
-- repository indexing
-- durable memory
-- multi-workspace support
-- team workflows
+- durable memory and persistent workspace state
+- full editor/file-tree/terminal IDE surface
+- cross-language indexing beyond the current Rust LSP path
+- fine-grained tool-call approval inside provider CLIs
+- team workflows and CI-deep integrations
 
 ## Non-Goals Right Now
 
@@ -166,7 +177,7 @@ Still fake / incomplete:
 - not a browser-first app
 - not a generic chatbot wrapper
 - not a production-ready agent runtime yet
-- not a multi-process system by default
+- not a remote multi-service control plane
 
 ## Docs
 

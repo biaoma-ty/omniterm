@@ -4,7 +4,7 @@
 
 ```text
 本地优先的 AI 开发工作台
-单个 Rust 原生桌面壳 + 内嵌 runtime
+Rust 桌面壳 + 本地 broker + runtime
 这是原型仓库，不是生产软件
 ```
 
@@ -20,38 +20,40 @@
 
 ## 当前形态
 
-当前真正默认可用的链路只有一条：
+当前真正默认可用的本地链路只有一条：
 
 - `apps/desktop`
   基于 `egui` + `eframe` 的 Rust 原生桌面应用
-- `packages/dashboard-runtime`
-  内嵌在桌面进程里的 runtime store、seed 和 reducer
-- `packages/dashboard-contracts`
-  UI 和 runtime 共用的 Rust 状态模型
-
-仓库里还保留了一些旧的参考实现：
-
 - `apps/locald`
-  同一套 runtime 的 legacy HTTP 包装层
+  负责 dashboard、agent session、workspace 信号和 LSP 的本地 broker
+- `packages/dashboard-runtime`
+  负责权威 runtime 状态、workspace 采集和 action reducer
+- `packages/dashboard-contracts`
+  desktop、locald 和 runtime 共用的 Rust 状态模型
+
+仓库里还保留了一些已归档的参考实现：
+
 - `apps/api`
-  旧的 Node/Fastify 后端
+  已归档的 Node/Fastify dashboard 原型
 - `apps/web`
-  旧的 Rust Web 原型
+  已归档的 Rust Web dashboard 原型
 - `apps/cli`
-  最小 CLI 原型
+  已归档的概念 CLI
 
 ## 运行时接口
 
-默认运行时接口是进程内 action dispatch：
+当前默认本地接口会先经过 `apps/locald`：
+
+```text
+desktop -> locald -> runtime
+```
+
+runtime 内部的状态流转仍然基于 action：
 
 ```text
 snapshot()
 dispatch(action)
-```
 
-当前支持的动作：
-
-```text
 generate-tests
 start-debug
 stop-debug
@@ -60,19 +62,19 @@ apply-fix
 reset
 ```
 
-如果你显式运行 `apps/locald`，它会把同一套状态机包装成一个本地 HTTP 兼容层。
+`apps/locald` 也承载了桌面端当前正在使用的 agent session 和 Rust LSP 接口。
 
 ## 架构
 
 ```mermaid
 flowchart LR
     User["用户"] --> Desktop["apps/desktop"]
-    Desktop --> Runtime["packages/dashboard-runtime"]
+    Desktop --> Locald["apps/locald"]
+    Locald --> Runtime["packages/dashboard-runtime"]
     Runtime --> Contracts["packages/dashboard-contracts"]
-    Locald["apps/locald（legacy）"] -. 包装 .-> Runtime
-    Desktop -. 参考 .-> Web["apps/web"]
-    Desktop -. 参考 .-> CLI["apps/cli"]
-    Locald -. 参考 .-> API["apps/api"]
+    Desktop -. 归档 .-> Web["apps/web"]
+    Desktop -. 归档 .-> CLI["apps/cli"]
+    Locald -. 归档 .-> API["apps/api"]
 ```
 
 ## 仓库结构
@@ -80,11 +82,11 @@ flowchart LR
 ```text
 omniterm/
 ├── apps/
-│   ├── api/                   # 旧的 Node API
-│   ├── cli/                   # 最小 CLI 原型
+│   ├── api/                   # 已归档 Node API
+│   ├── cli/                   # 已归档 CLI 原型
 │   ├── desktop/               # 原生桌面应用
-│   ├── locald/                # legacy HTTP 包装层
-│   └── web/                   # 旧的 Rust Web 前端
+│   ├── locald/                # desktop/runtime/agent/LSP 的本地 broker
+│   └── web/                   # 已归档 Rust Web 前端
 ├── packages/
 │   ├── core/                  # TS 产品与领域包
 │   ├── dashboard-contracts/   # 共享 Rust 契约 crate
@@ -121,25 +123,34 @@ pnpm dev
 这会启动：
 
 - 作为原生桌面应用运行的 `apps/desktop`
-- 同进程内嵌的 runtime
+- 按需由 desktop 拉起的 `apps/locald`
 
-`pnpm` 只在 legacy JS 包和全仓库验证脚本里需要。
+`pnpm` 只在 monorepo 快捷命令和已归档 JS surface 里需要。
 
 常用命令：
 
 ```bash
-cargo run -p omniterm-desktop                     # 纯 Rust 默认路径
-cargo run --manifest-path apps/locald/Cargo.toml # legacy HTTP 包装层
-pnpm dev            # 桌面应用 + 内嵌 runtime
+cargo run -p omniterm-desktop                     # 默认桌面路径
+cargo run --manifest-path apps/locald/Cargo.toml # 只启动本地 broker
+pnpm dev            # 桌面应用
 pnpm dev:desktop    # 等同于 pnpm dev
-pnpm dev:local      # legacy 本地 daemon 包装层
-pnpm dev:cli        # CLI 原型
-pnpm dev:api        # Node API 参考实现
-pnpm build          # core + Rust workspace + cli
-pnpm typecheck      # TS + cargo check --workspace
+pnpm dev:local      # 只启动本地 broker
+pnpm build          # Rust workspace release 构建
+pnpm typecheck      # cargo check --workspace
 pnpm start          # 以 release 模式启动桌面应用
 pnpm start:desktop  # 以 release 模式启动桌面应用
-pnpm start:local    # 以 release 模式启动 legacy daemon
+pnpm start:local    # 以 release 模式启动本地 broker
+```
+
+已归档参考实现命令：
+
+```bash
+pnpm build:legacy         # 已归档 TS 包
+pnpm dev:legacy:cli       # 已归档 CLI 原型
+pnpm dev:legacy:api       # 已归档 Node API 原型
+pnpm start:legacy:cli     # 已归档 CLI 原型（release）
+pnpm start:legacy:api     # 已归档 Node API 原型
+pnpm typecheck:legacy     # 已归档 TS 验证
 ```
 
 ## 现在什么是真的，什么还是假的
@@ -147,18 +158,18 @@ pnpm start:local    # 以 release 模式启动 legacy daemon
 已经是真的：
 
 - Rust 原生桌面应用
-- Rust 内嵌 runtime
+- Rust 本地 broker，负责 dashboard、agent 和 LSP
+- 来自 git / gh / rust-analyzer 的实时 workspace 状态
 - 共享 Rust 契约层
-- 本地状态流转闭环
+- 带审批的本地 agent 执行闭环
 
 还没做完 / 仍是假的：
 
-- 持久化存储
-- 真正的 shell / PTY 执行
-- 仓库索引
-- 长期记忆
-- 多工作区支持
-- 团队工作流
+- 长期记忆和持久化 workspace 状态
+- 完整的 editor/file-tree/terminal IDE 壳
+- Rust 之外更完整的跨语言索引
+- provider CLI 内部更细粒度的工具调用审批
+- 团队工作流和更深的 CI 集成
 
 ## 当前明确不是的东西
 
@@ -166,7 +177,7 @@ pnpm start:local    # 以 release 模式启动 legacy daemon
 - 不是浏览器优先应用
 - 不是通用聊天外壳
 - 还不是生产可用的 agent runtime
-- 默认也不是多进程系统
+- 不是远端多服务控制面
 
 ## 文档
 

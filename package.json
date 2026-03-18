@@ -9,19 +9,21 @@
   },
   "packageManager": "pnpm@10.12.4",
   "scripts": {
-    "build": "pnpm --filter @omniterm/core build && cargo build -p omniterm-desktop --release && pnpm --filter @omniterm/cli build",
-    "build:api": "pnpm --filter @omniterm/api build",
+    "build": "cargo build --workspace --release",
+    "build:legacy": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/cli build && pnpm --filter @omniterm/api build",
+    "build:legacy:api": "pnpm --filter @omniterm/api build",
     "dev": "cargo run --manifest-path apps/desktop/Cargo.toml",
     "dev:desktop": "cargo run --manifest-path apps/desktop/Cargo.toml",
     "dev:local": "cargo run --manifest-path apps/locald/Cargo.toml",
-    "dev:api": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/api dev",
-    "dev:cli": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/cli dev",
+    "dev:legacy:api": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/api dev",
+    "dev:legacy:cli": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/cli dev",
     "start": "cargo run --manifest-path apps/desktop/Cargo.toml --release",
-    "start:api": "pnpm --filter @omniterm/api start",
     "start:local": "cargo run --manifest-path apps/locald/Cargo.toml --release",
     "start:desktop": "cargo run --manifest-path apps/desktop/Cargo.toml --release",
-    "start:cli": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/cli start",
-    "typecheck": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/core typecheck && pnpm --filter @omniterm/cli typecheck && cargo check -p omniterm-desktop",
-    "typecheck:api": "pnpm --filter @omniterm/api typecheck"
+    "start:legacy:api": "pnpm --filter @omniterm/api start",
+    "start:legacy:cli": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/cli start",
+    "typecheck": "cargo check --workspace",
+    "typecheck:legacy": "pnpm --filter @omniterm/core build && pnpm --filter @omniterm/core typecheck && pnpm --filter @omniterm/cli typecheck && pnpm --filter @omniterm/api typecheck",
+    "typecheck:legacy:api": "pnpm --filter @omniterm/api typecheck"
   }
 }
