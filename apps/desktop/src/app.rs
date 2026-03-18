@@ -12,14 +12,15 @@ use dashboard_contracts::{
     AgentSessionStatus, CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary,
     CreateAgentSessionRequest, DashboardConnection, DashboardState, DashboardTask, DashboardTest,
     DebugSession, DetailPanelState, LspAnalysisStatus, LspDiagnostic, LspDiagnosticSeverity,
-    LspDocumentAnalysis, LspDocumentAnalysisRequest, LspDocumentSymbol, LspServerInfo,
+    LspDocumentAnalysis, LspDocumentAnalysisRequest, LspDocumentPositionInsight,
+    LspDocumentPositionRequest, LspDocumentSymbol, LspHoverContent, LspLocation, LspServerInfo,
     PipelineStep, ReviewItem, TaskLiveMetric, TaskTestSnapshot, TestCodeLine, WorkspaceBranch,
     WorkspaceIssue, WorkspaceMilestone, WorkspacePullRequest,
 };
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Button, CentralPanel, Color32, Context, FontFamily, FontId,
-    Frame, Id, Layout, Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense, SidePanel,
-    Stroke, TextEdit, TopBottomPanel, Ui, Vec2, ViewportCommand,
+    self, pos2, vec2, Align, Align2, Button, CentralPanel, Color32, Context, DragValue, FontFamily,
+    FontId, Frame, Id, Layout, Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
+    SidePanel, Stroke, TextEdit, TopBottomPanel, Ui, Vec2, ViewportCommand,
 };
 use rfd::FileDialog;
 
@@ -141,9 +142,13 @@ impl Default for AgentPanelState {
 struct CodeIntelligenceState {
     servers: Vec<LspServerInfo>,
     analysis: Option<LspDocumentAnalysis>,
+    insight: Option<LspDocumentPositionInsight>,
     analysis_target: Option<String>,
+    insight_target: Option<String>,
+    focus_line: Option<u32>,
     servers_in_flight: bool,
     analysis_in_flight: bool,
+    insight_in_flight: bool,
 }
 
 pub struct NexusDesktopApp {
@@ -311,6 +316,8 @@ impl NexusDesktopApp {
         let Some((root, path)) = self.current_code_analysis_target() else {
             self.code_intel.analysis = None;
             self.code_intel.analysis_target = None;
+            self.code_intel.insight = None;
+            self.code_intel.insight_target = None;
             return;
         };
 
@@ -331,6 +338,41 @@ impl NexusDesktopApp {
     fn refresh_current_file_analysis(&mut self) {
         self.code_intel.analysis_target = None;
         self.request_current_file_analysis();
+    }
+
+    fn request_current_file_insight(&mut self) {
+        let Some((root, path)) = self.current_code_analysis_target() else {
+            self.code_intel.insight = None;
+            self.code_intel.insight_target = None;
+            return;
+        };
+        let Some(line) = self.current_code_focus_line() else {
+            self.code_intel.insight = None;
+            self.code_intel.insight_target = None;
+            return;
+        };
+        let column = 1_u32;
+        let target = format!("{root}::{path}:{line}:{column}");
+        if self.code_intel.insight_in_flight
+            || self.code_intel.insight_target.as_deref() == Some(target.as_str())
+        {
+            return;
+        }
+
+        self.code_intel.insight_in_flight = true;
+        self.code_intel.insight_target = Some(target);
+        self.code_intel.insight = None;
+        self.locald.request_lsp_insight(LspDocumentPositionRequest {
+            root,
+            path,
+            line,
+            column,
+        });
+    }
+
+    fn refresh_current_file_insight(&mut self) {
+        self.code_intel.insight_target = None;
+        self.request_current_file_insight();
     }
 
     fn persist_agent_settings(&mut self) {
@@ -535,8 +577,12 @@ impl NexusDesktopApp {
 
     fn clear_code_intelligence(&mut self) {
         self.code_intel.analysis = None;
+        self.code_intel.insight = None;
         self.code_intel.analysis_target = None;
+        self.code_intel.insight_target = None;
+        self.code_intel.focus_line = None;
         self.code_intel.analysis_in_flight = false;
+        self.code_intel.insight_in_flight = false;
     }
 
     fn handle_dashboard_action_side_effect(&mut self, action: &str) {
@@ -617,6 +663,37 @@ impl NexusDesktopApp {
             root_path.display().to_string(),
             file_path.display().to_string(),
         ))
+    }
+
+    fn current_code_focus_line(&self) -> Option<u32> {
+        self.code_intel
+            .focus_line
+            .or_else(|| default_focus_line(&self.dashboard.detail))
+    }
+
+    fn current_code_insight_target(&self) -> Option<(String, String, u32, u32)> {
+        let (root, path) = self.current_code_analysis_target()?;
+        let line = self.current_code_focus_line()?;
+        Some((root, path, line, 1))
+    }
+
+    fn insight_matches_current_position(&self) -> bool {
+        let Some(insight) = self.code_intel.insight.as_ref() else {
+            return false;
+        };
+        let Some((root, path, line, column)) = self.current_code_insight_target() else {
+            return false;
+        };
+
+        insight.root == root
+            && insight.path == path
+            && insight.line == line
+            && insight.column == column
+    }
+
+    fn select_code_focus_line(&mut self, line: u32) {
+        self.code_intel.focus_line = Some(line);
+        self.code_intel.insight_target = None;
     }
 
     fn analysis_matches_current_file(&self) -> bool {
@@ -891,10 +968,32 @@ impl NexusDesktopApp {
                             envelope.analysis.root, envelope.analysis.path
                         ));
                         self.code_intel.analysis = Some(envelope.analysis);
+                        if self.current_code_focus_line().is_none() {
+                            self.code_intel.focus_line = default_focus_line(&self.dashboard.detail);
+                        }
                     }
                     Err(error) => {
                         self.code_intel.analysis = None;
                         self.error = Some(format!("Failed to analyze code with LSP: {error}"));
+                    }
+                }
+            }
+            LocaldResponse::LspInsight(result) => {
+                self.code_intel.insight_in_flight = false;
+                match result {
+                    Ok(envelope) => {
+                        self.code_intel.insight_target = Some(format!(
+                            "{}::{}:{}:{}",
+                            envelope.insight.root,
+                            envelope.insight.path,
+                            envelope.insight.line,
+                            envelope.insight.column
+                        ));
+                        self.code_intel.insight = Some(envelope.insight);
+                    }
+                    Err(error) => {
+                        self.code_intel.insight = None;
+                        self.error = Some(format!("Failed to inspect code position: {error}"));
                     }
                 }
             }
@@ -952,6 +1051,13 @@ impl NexusDesktopApp {
             && (!self.analysis_matches_current_file() || self.code_intel.analysis.is_none());
         if should_sync_analysis && !self.code_intel.analysis_in_flight {
             self.request_current_file_analysis();
+        }
+
+        let should_sync_insight = self.active_tab == DetailTab::Code
+            && self.current_code_insight_target().is_some()
+            && (!self.insight_matches_current_position() || self.code_intel.insight.is_none());
+        if should_sync_insight && !self.code_intel.insight_in_flight {
+            self.request_current_file_insight();
         }
 
         let should_poll_events = self
@@ -1975,6 +2081,19 @@ impl NexusDesktopApp {
     }
 
     fn show_code_tab(&mut self, ui: &mut Ui, detail: &DetailPanelState) {
+        if let Some(max_line) = max_focus_line(detail) {
+            if self
+                .code_intel
+                .focus_line
+                .is_some_and(|line| line == 0 || line > max_line)
+            {
+                self.code_intel.focus_line = None;
+            }
+        }
+        if self.code_intel.focus_line.is_none() {
+            self.code_intel.focus_line = default_focus_line(detail);
+        }
+
         panel_card(ui, CARD, Some(BORDER), |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -2014,6 +2133,7 @@ impl NexusDesktopApp {
                         .clicked()
                     {
                         self.refresh_current_file_analysis();
+                        self.refresh_current_file_insight();
                     }
                 });
             });
@@ -2038,14 +2158,26 @@ impl NexusDesktopApp {
                 line,
                 self.breakpoints.contains(&line.num),
                 detail.debug_session.active && line.num == detail.debug_session.paused_line,
+                self.current_code_focus_line() == Some(line.num as u32),
             );
         }
     }
 
-    fn code_line_row(&mut self, ui: &mut Ui, line: &CodeLine, breakpoint: bool, active_line: bool) {
+    fn code_line_row(
+        &mut self,
+        ui: &mut Ui,
+        line: &CodeLine,
+        breakpoint: bool,
+        active_line: bool,
+        focused_line: bool,
+    ) {
         let is_divider = line.num == 0;
-        let fill = if active_line {
+        let fill = if active_line && focused_line {
+            tint(BLUE, 0.18)
+        } else if active_line {
             tint(GOLD, 0.12)
+        } else if focused_line {
+            tint(BLUE, 0.10)
         } else if line.added == Some(true) {
             tint(LIME, 0.08)
         } else if line.removed == Some(true) {
@@ -2056,7 +2188,7 @@ impl NexusDesktopApp {
             Color32::TRANSPARENT
         };
 
-        Frame::none()
+        let line_response = Frame::none()
             .fill(fill)
             .stroke(Stroke::new(
                 if breakpoint { 2.0 } else { 1.0 },
@@ -2124,9 +2256,24 @@ impl NexusDesktopApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new("◀ paused").monospace().color(GOLD));
                         });
+                    } else if focused_line {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new("◀ focus").monospace().color(BLUE));
+                        });
                     }
                 });
             });
+
+        if !is_divider {
+            let response = ui.interact(
+                line_response.response.rect,
+                Id::new(("code-line", &self.dashboard.detail.code_file, line.num)),
+                Sense::click(),
+            );
+            if response.clicked() {
+                self.select_code_focus_line(line.num as u32);
+            }
+        }
     }
 
     fn current_code_analysis(&self) -> Option<&LspDocumentAnalysis> {
@@ -2137,7 +2284,15 @@ impl NexusDesktopApp {
         self.code_intel.analysis.as_ref()
     }
 
-    fn show_code_insights(&self, ui: &mut Ui) {
+    fn current_code_insight(&self) -> Option<&LspDocumentPositionInsight> {
+        if !self.insight_matches_current_position() {
+            return None;
+        }
+
+        self.code_intel.insight.as_ref()
+    }
+
+    fn show_code_insights(&mut self, ui: &mut Ui) {
         if self.code_intel.analysis_in_flight {
             panel_card(ui, ELEVATED, Some(BORDER), |ui| {
                 ui.label(
@@ -2149,7 +2304,7 @@ impl NexusDesktopApp {
             return;
         }
 
-        let Some(analysis) = self.current_code_analysis() else {
+        let Some(analysis) = self.current_code_analysis().cloned() else {
             panel_card(ui, ELEVATED, Some(BORDER), |ui| {
                 ui.label(
                     RichText::new("No live code intelligence is loaded for this file yet.")
@@ -2162,12 +2317,14 @@ impl NexusDesktopApp {
 
         let (error_count, warning_count, info_count, hint_count) =
             diagnostic_counts(&analysis.diagnostics);
+        let max_line = max_focus_line(&self.dashboard.detail);
+        let mut focus_line = self.current_code_focus_line().unwrap_or(1);
 
         panel_card(ui, ELEVATED, Some(BORDER), |ui| {
             ui.horizontal_wrapped(|ui| {
                 chip(
                     ui,
-                    lsp_analysis_label(analysis),
+                    lsp_analysis_label(&analysis),
                     lsp_analysis_color(analysis.status),
                 );
                 chip(
@@ -2188,11 +2345,71 @@ impl NexusDesktopApp {
                 if hint_count > 0 {
                     chip(ui, &format!("{hint_count} hints"), MUTED);
                 }
+                if let Some(max_line) = max_line {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Focus").monospace().color(DIM));
+                    let response = ui.add(
+                        DragValue::new(&mut focus_line)
+                            .clamp_range(1..=max_line)
+                            .speed(1.0)
+                            .prefix("L"),
+                    );
+                    if response.changed() {
+                        self.select_code_focus_line(focus_line);
+                    }
+                }
+                if self.code_intel.insight_in_flight {
+                    chip(ui, "inspecting", GOLD);
+                } else if let Some(insight) = self.current_code_insight().cloned() {
+                    chip(
+                        ui,
+                        &format!(
+                            "{} defs · {} refs",
+                            insight.definitions.len(),
+                            insight.references.len()
+                        ),
+                        if matches!(insight.status, LspAnalysisStatus::Ready) {
+                            BLUE
+                        } else {
+                            ROSE
+                        },
+                    );
+                }
             });
 
             if let Some(error) = &analysis.error {
                 ui.add_space(8.0);
                 ui.label(RichText::new(error).monospace().color(ROSE));
+            }
+        });
+
+        ui.add_space(8.0);
+        panel_card(ui, CARD, Some(BORDER), |ui| {
+            ui.label(RichText::new("Position Insights").strong().color(SOFT));
+            ui.add_space(6.0);
+            if self.code_intel.insight_in_flight {
+                ui.label(
+                    RichText::new("Resolving hover, definitions, and references…")
+                        .monospace()
+                        .color(SOFT),
+                );
+            } else if let Some(insight) = self.current_code_insight().cloned() {
+                if let Some(error) = &insight.error {
+                    ui.label(RichText::new(error).monospace().color(ROSE));
+                    ui.add_space(6.0);
+                }
+
+                show_hover_section(ui, &insight.hover);
+                ui.add_space(8.0);
+                show_location_section(ui, "Definitions", &analysis.root, &insight.definitions, 6);
+                ui.add_space(8.0);
+                show_location_section(ui, "References", &analysis.root, &insight.references, 8);
+            } else {
+                ui.label(
+                    RichText::new("Pick a line in the code view to inspect hover, definitions, and references.")
+                        .monospace()
+                        .color(DIM),
+                );
             }
         });
 
@@ -2521,6 +2738,7 @@ impl NexusDesktopApp {
                     line,
                     self.breakpoints.contains(&line.num),
                     line.num == detail.debug_session.paused_line,
+                    self.current_code_focus_line() == Some(line.num as u32),
                 );
             }
         } else {
@@ -4093,6 +4311,100 @@ fn show_document_symbol(
     }
 }
 
+fn show_hover_section(ui: &mut Ui, hover: &[LspHoverContent]) {
+    ui.label(RichText::new("Hover").strong().color(SOFT));
+    ui.add_space(6.0);
+    if hover.is_empty() {
+        ui.label(
+            RichText::new("No hover content returned for the focused line.")
+                .monospace()
+                .color(DIM),
+        );
+        return;
+    }
+
+    for item in hover.iter().take(3) {
+        panel_card(ui, ELEVATED, Some(BORDER), |ui| {
+            if let Some(kind) = &item.kind {
+                ui.label(RichText::new(kind).monospace().color(BLUE));
+                ui.add_space(4.0);
+            }
+            ui.label(RichText::new(item.value.trim()).monospace().color(SOFT));
+        });
+    }
+}
+
+fn show_location_section(
+    ui: &mut Ui,
+    title: &str,
+    root: &str,
+    locations: &[LspLocation],
+    limit: usize,
+) {
+    ui.label(RichText::new(title).strong().color(SOFT));
+    ui.add_space(6.0);
+    if locations.is_empty() {
+        ui.label(
+            RichText::new(format!("No {title} returned for the focused line."))
+                .monospace()
+                .color(DIM),
+        );
+        return;
+    }
+
+    for location in locations.iter().take(limit) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("L{}:{}", location.line, location.column))
+                    .monospace()
+                    .color(CYAN),
+            );
+            ui.label(
+                RichText::new(display_location_path(root, &location.path))
+                    .monospace()
+                    .color(SOFT),
+            );
+        });
+    }
+
+    if locations.len() > limit {
+        ui.label(
+            RichText::new(format!("{} more locations hidden", locations.len() - limit))
+                .monospace()
+                .color(DIM),
+        );
+    }
+}
+
+fn display_location_path(root: &str, path: &str) -> String {
+    Path::new(path)
+        .strip_prefix(root)
+        .ok()
+        .map(|relative| relative.display().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
+fn default_focus_line(detail: &DetailPanelState) -> Option<u32> {
+    if detail.debug_session.active && detail.debug_session.paused_line > 0 {
+        return Some(detail.debug_session.paused_line as u32);
+    }
+
+    detail
+        .code_lines
+        .iter()
+        .find(|line| line.num > 0)
+        .map(|line| line.num as u32)
+}
+
+fn max_focus_line(detail: &DetailPanelState) -> Option<u32> {
+    detail
+        .code_lines
+        .iter()
+        .filter(|line| line.num > 0)
+        .map(|line| line.num as u32)
+        .max()
+}
+
 fn priority_color(priority: &str) -> Color32 {
     match priority {
         "P0" => ROSE,
@@ -4170,5 +4482,26 @@ fn same_workspace_path(left: &str, right: &str) -> bool {
         left == right
     } else {
         left_path == right_path
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dashboard_runtime::create_dashboard_state;
+
+    #[test]
+    fn default_focus_line_prefers_paused_line_when_debugger_is_active() {
+        let mut detail = create_dashboard_state().detail;
+        detail.debug_session.active = true;
+        detail.debug_session.paused_line = 14;
+
+        assert_eq!(default_focus_line(&detail), Some(14));
+    }
+
+    #[test]
+    fn display_location_path_strips_workspace_root_prefix() {
+        let location = display_location_path("/tmp/demo", "/tmp/demo/apps/desktop/src/app.rs");
+        assert_eq!(location, "apps/desktop/src/app.rs");
     }
 }

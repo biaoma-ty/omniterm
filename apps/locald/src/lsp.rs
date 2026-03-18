@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dashboard_contracts::{
     LspAnalysisStatus, LspDiagnostic, LspDiagnosticSeverity, LspDocumentAnalysis,
-    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspDocumentSymbol, LspServerInfo,
-    LspServerStatus, LspServersEnvelope,
+    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspDocumentPositionEnvelope,
+    LspDocumentPositionInsight, LspDocumentPositionRequest, LspDocumentSymbol, LspHoverContent,
+    LspLocation, LspServerInfo, LspServerStatus, LspServersEnvelope,
 };
 use serde_json::{json, Value};
 use url::Url;
@@ -26,6 +27,15 @@ pub struct LspService;
 enum ReaderEvent {
     Message(Value),
     Error(String),
+}
+
+struct RustAnalyzerSession {
+    child: Child,
+    stdin: ChildStdin,
+    reader: Receiver<ReaderEvent>,
+    stderr_log: Arc<Mutex<String>>,
+    document_uri: String,
+    next_request_id: u64,
 }
 
 impl LspService {
@@ -122,6 +132,100 @@ impl LspService {
             },
         }
     }
+
+    pub fn inspect_document_position(
+        &self,
+        request: LspDocumentPositionRequest,
+    ) -> LspDocumentPositionEnvelope {
+        let request_path = request.path.clone();
+        let request_root = request.root.clone();
+
+        let Some(_language) = language_for_path(&request.path) else {
+            return LspDocumentPositionEnvelope {
+                insight: build_position_insight(
+                    LspAnalysisStatus::Unsupported,
+                    None,
+                    request_root,
+                    request_path,
+                    request.line,
+                    request.column,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some("No LSP server is configured for this file type yet.".into()),
+                ),
+            };
+        };
+
+        let server = describe_rust_analyzer();
+        if !server.available {
+            return LspDocumentPositionEnvelope {
+                insight: build_position_insight(
+                    LspAnalysisStatus::Unavailable,
+                    Some(RUST_ANALYZER_ID),
+                    request_root,
+                    request_path,
+                    request.line,
+                    request.column,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some("`rust-analyzer` is not installed or not available on PATH.".into()),
+                ),
+            };
+        }
+
+        let (root, path) = match resolve_target_paths(&request.root, &request.path) {
+            Ok(targets) => targets,
+            Err(error) => {
+                return LspDocumentPositionEnvelope {
+                    insight: build_position_insight(
+                        LspAnalysisStatus::Failed,
+                        Some(RUST_ANALYZER_ID),
+                        request_root,
+                        request_path,
+                        request.line,
+                        request.column,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(error),
+                    ),
+                };
+            }
+        };
+
+        match inspect_with_rust_analyzer(&root, &path, request.line, request.column) {
+            Ok((hover, definitions, references)) => LspDocumentPositionEnvelope {
+                insight: build_position_insight(
+                    LspAnalysisStatus::Ready,
+                    Some(RUST_ANALYZER_ID),
+                    root.display().to_string(),
+                    path.display().to_string(),
+                    request.line,
+                    request.column,
+                    hover,
+                    definitions,
+                    references,
+                    None,
+                ),
+            },
+            Err(error) => LspDocumentPositionEnvelope {
+                insight: build_position_insight(
+                    LspAnalysisStatus::Failed,
+                    Some(RUST_ANALYZER_ID),
+                    root.display().to_string(),
+                    path.display().to_string(),
+                    request.line,
+                    request.column,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(error),
+                ),
+            },
+        }
+    }
 }
 
 fn build_analysis(
@@ -143,6 +247,33 @@ fn build_analysis(
         generated_at: now_timestamp(),
         diagnostics,
         symbols,
+        error,
+    }
+}
+
+fn build_position_insight(
+    status: LspAnalysisStatus,
+    server_id: Option<&str>,
+    root: String,
+    path: String,
+    line: u32,
+    column: u32,
+    hover: Vec<LspHoverContent>,
+    definitions: Vec<LspLocation>,
+    references: Vec<LspLocation>,
+    error: Option<String>,
+) -> LspDocumentPositionInsight {
+    LspDocumentPositionInsight {
+        status,
+        server_id: server_id.map(str::to_owned),
+        root,
+        path,
+        line,
+        column,
+        generated_at: now_timestamp(),
+        hover,
+        definitions,
+        references,
         error,
     }
 }
@@ -177,6 +308,122 @@ fn describe_rust_analyzer() -> LspServerInfo {
         } else {
             vec!["Install rust-analyzer locally to enable Rust code intelligence.".into()]
         },
+    }
+}
+
+impl RustAnalyzerSession {
+    fn start(root: &Path, path: &Path) -> Result<Self, String> {
+        let executable = resolve_executable("rust-analyzer").ok_or_else(|| {
+            "`rust-analyzer` is not installed or not available on PATH.".to_string()
+        })?;
+        let document_uri = Url::from_file_path(path)
+            .map_err(|_| format!("Failed to convert `{}` to a file URI.", path.display()))?
+            .to_string();
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("Failed to read `{}`: {error}", path.display()))?;
+
+        let mut child = Command::new(executable)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(root)
+            .spawn()
+            .map_err(|error| format!("Failed to launch rust-analyzer: {error}"))?;
+
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "rust-analyzer stdin was unavailable.".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "rust-analyzer stdout was unavailable.".to_string())?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| "rust-analyzer stderr was unavailable.".to_string())?;
+        let stderr_log = Arc::new(Mutex::new(String::new()));
+
+        let reader = spawn_reader(stdout);
+        drain_stderr(stderr, Arc::clone(&stderr_log));
+
+        let root_uri = Url::from_directory_path(root)
+            .map_err(|_| format!("Failed to convert `{}` to a workspace URI.", root.display()))?
+            .to_string();
+
+        write_request(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({
+                "processId": null,
+                "clientInfo": {
+                    "name": "omniterm-locald",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "rootUri": root_uri,
+                "workspaceFolders": [
+                    {
+                        "uri": root_uri,
+                        "name": root.file_name().and_then(|name| name.to_str()).unwrap_or("workspace"),
+                    }
+                ],
+                "capabilities": {
+                    "textDocument": {
+                        "documentSymbol": {
+                            "hierarchicalDocumentSymbolSupport": true
+                        }
+                    }
+                }
+            }),
+        )?;
+        wait_for_response(&reader, 1, ANALYSIS_TIMEOUT)?;
+        write_notification(&mut stdin, "initialized", json!({}))?;
+        write_notification(
+            &mut stdin,
+            "textDocument/didOpen",
+            json!({
+                "textDocument": {
+                    "uri": document_uri,
+                    "languageId": "rust",
+                    "version": 1,
+                    "text": text,
+                }
+            }),
+        )?;
+
+        Ok(Self {
+            child,
+            stdin,
+            reader,
+            stderr_log,
+            document_uri,
+            next_request_id: 2,
+        })
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        write_request(&mut self.stdin, request_id, method, params)?;
+        wait_for_response(&self.reader, request_id, ANALYSIS_TIMEOUT)
+    }
+
+    fn shutdown(&mut self) {
+        shutdown_rust_analyzer(&mut self.child, &mut self.stdin, &self.reader);
+    }
+
+    fn with_stderr_context(&self, error: String) -> String {
+        let stderr = stderr_tail(&self.stderr_log);
+        if stderr.is_empty() {
+            error
+        } else {
+            format!("{error}\nrust-analyzer stderr:\n{stderr}")
+        }
+    }
+
+    fn document_uri(&self) -> &str {
+        &self.document_uri
     }
 }
 
@@ -251,109 +498,74 @@ fn analyze_with_rust_analyzer(
     root: &Path,
     path: &Path,
 ) -> Result<(Vec<LspDiagnostic>, Vec<LspDocumentSymbol>), String> {
-    let executable = resolve_executable("rust-analyzer")
-        .ok_or_else(|| "`rust-analyzer` is not installed or not available on PATH.".to_string())?;
-    let uri = Url::from_file_path(path)
-        .map_err(|_| format!("Failed to convert `{}` to a file URI.", path.display()))?
-        .to_string();
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("Failed to read `{}`: {error}", path.display()))?;
-
-    let mut child = Command::new(executable)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .current_dir(root)
-        .spawn()
-        .map_err(|error| format!("Failed to launch rust-analyzer: {error}"))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "rust-analyzer stdin was unavailable.".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "rust-analyzer stdout was unavailable.".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "rust-analyzer stderr was unavailable.".to_string())?;
-    let stderr_log = Arc::new(Mutex::new(String::new()));
-
-    let reader = spawn_reader(stdout);
-    drain_stderr(stderr, Arc::clone(&stderr_log));
-
-    let root_uri = Url::from_directory_path(root)
-        .map_err(|_| format!("Failed to convert `{}` to a workspace URI.", root.display()))?
-        .to_string();
-    let mut request_id = 1_u64;
-
+    let mut session = RustAnalyzerSession::start(root, path)?;
+    let request_id = session.next_request_id;
+    session.next_request_id += 1;
+    let document_uri = session.document_uri().to_string();
     write_request(
-        &mut stdin,
-        request_id,
-        "initialize",
-        json!({
-            "processId": null,
-            "clientInfo": {
-                "name": "omniterm-locald",
-                "version": env!("CARGO_PKG_VERSION"),
-            },
-            "rootUri": root_uri,
-            "workspaceFolders": [
-                {
-                    "uri": root_uri,
-                    "name": root.file_name().and_then(|name| name.to_str()).unwrap_or("workspace"),
-                }
-            ],
-            "capabilities": {
-                "textDocument": {
-                    "documentSymbol": {
-                        "hierarchicalDocumentSymbolSupport": true
-                    }
-                }
-            }
-        }),
-    )?;
-    wait_for_response(&reader, request_id, ANALYSIS_TIMEOUT)?;
-
-    write_notification(&mut stdin, "initialized", json!({}))?;
-    write_notification(
-        &mut stdin,
-        "textDocument/didOpen",
-        json!({
-            "textDocument": {
-                "uri": uri,
-                "languageId": "rust",
-                "version": 1,
-                "text": text,
-            }
-        }),
-    )?;
-
-    request_id += 1;
-    write_request(
-        &mut stdin,
+        &mut session.stdin,
         request_id,
         "textDocument/documentSymbol",
         json!({
             "textDocument": {
-                "uri": uri,
+                "uri": document_uri,
             }
         }),
     )?;
 
-    let result = collect_analysis(&reader, request_id, &uri);
-    shutdown_rust_analyzer(&mut child, &mut stdin, &reader);
+    let result = collect_analysis(&session.reader, request_id, &document_uri);
+    session.shutdown();
+    result.map_err(|error| session.with_stderr_context(error))
+}
 
-    result.map_err(|error| {
-        let stderr = stderr_tail(&stderr_log);
-        if stderr.is_empty() {
-            error
-        } else {
-            format!("{error}\nrust-analyzer stderr:\n{stderr}")
-        }
-    })
+fn inspect_with_rust_analyzer(
+    root: &Path,
+    path: &Path,
+    line: u32,
+    column: u32,
+) -> Result<(Vec<LspHoverContent>, Vec<LspLocation>, Vec<LspLocation>), String> {
+    let mut session = RustAnalyzerSession::start(root, path)?;
+    let position = json!({
+        "line": line.saturating_sub(1),
+        "character": column.saturating_sub(1),
+    });
+    let document = json!({
+        "uri": session.document_uri(),
+    });
+
+    let hover = session
+        .request(
+            "textDocument/hover",
+            json!({
+                "textDocument": document.clone(),
+                "position": position.clone(),
+            }),
+        )
+        .map(|response| parse_hover_contents(response.get("result")))?;
+    let definitions = session
+        .request(
+            "textDocument/definition",
+            json!({
+                "textDocument": document.clone(),
+                "position": position.clone(),
+            }),
+        )
+        .map(|response| dedupe_locations(parse_locations(response.get("result"))))?;
+    let references = session
+        .request(
+            "textDocument/references",
+            json!({
+                "textDocument": document,
+                "position": position,
+                "context": {
+                    "includeDeclaration": true,
+                }
+            }),
+        )
+        .map(|response| dedupe_locations(parse_locations(response.get("result"))))?;
+
+    session.shutdown();
+    Ok((hover, definitions, references))
 }
 
 fn collect_analysis(
@@ -620,6 +832,112 @@ fn parse_document_symbols(result: Option<&Value>) -> Vec<LspDocumentSymbol> {
             }
         })
         .collect()
+}
+
+fn parse_hover_contents(result: Option<&Value>) -> Vec<LspHoverContent> {
+    let Some(result) = result else {
+        return Vec::new();
+    };
+
+    match result.get("contents") {
+        Some(Value::Array(items)) => items.iter().filter_map(parse_hover_content).collect(),
+        Some(value) => parse_hover_content(value).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn parse_hover_content(value: &Value) -> Option<LspHoverContent> {
+    match value {
+        Value::String(text) => Some(LspHoverContent {
+            kind: None,
+            value: text.clone(),
+        }),
+        Value::Object(_) => {
+            let content = value
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if content.is_empty() {
+                return None;
+            }
+
+            Some(LspHoverContent {
+                kind: value
+                    .get("language")
+                    .or_else(|| value.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                value: content,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_locations(result: Option<&Value>) -> Vec<LspLocation> {
+    match result {
+        Some(Value::Array(items)) => items.iter().filter_map(parse_location).collect(),
+        Some(value) => parse_location(value).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn parse_location(value: &Value) -> Option<LspLocation> {
+    let (uri, range) = if let Some(target_uri) = value.get("targetUri").and_then(Value::as_str) {
+        let range = value
+            .get("targetSelectionRange")
+            .or_else(|| value.get("targetRange"))
+            .or_else(|| value.get("range"))?;
+        (target_uri, range)
+    } else {
+        (
+            value.get("uri").and_then(Value::as_str)?,
+            value.get("range")?,
+        )
+    };
+
+    let start = range.get("start").unwrap_or(&Value::Null);
+    let end = range.get("end").unwrap_or(start);
+
+    Some(LspLocation {
+        path: location_path_from_uri(uri),
+        line: start
+            .get("line")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as u32
+            + 1,
+        column: start
+            .get("character")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as u32
+            + 1,
+        end_line: end.get("line").and_then(Value::as_u64).unwrap_or_default() as u32 + 1,
+        end_column: end
+            .get("character")
+            .and_then(Value::as_u64)
+            .unwrap_or_default() as u32
+            + 1,
+    })
+}
+
+fn location_path_from_uri(uri: &str) -> String {
+    Url::parse(uri)
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| uri.to_string())
+}
+
+fn dedupe_locations(locations: Vec<LspLocation>) -> Vec<LspLocation> {
+    let mut deduped = Vec::with_capacity(locations.len());
+    for location in locations {
+        if !deduped.iter().any(|existing| existing == &location) {
+            deduped.push(location);
+        }
+    }
+    deduped
 }
 
 fn parse_document_symbol(value: &Value) -> LspDocumentSymbol {
@@ -948,6 +1266,72 @@ mod tests {
     }
 
     #[test]
+    fn parse_hover_contents_supports_marked_strings_and_markup_content() {
+        let hover = parse_hover_contents(Some(&json!({
+            "contents": [
+                {
+                    "language": "rust",
+                    "value": "fn helper(value: i32) -> i32"
+                },
+                {
+                    "kind": "markdown",
+                    "value": "**helper** adds one"
+                },
+                "plain fallback"
+            ]
+        })));
+
+        assert_eq!(hover.len(), 3);
+        assert_eq!(hover[0].kind.as_deref(), Some("rust"));
+        assert!(hover[0].value.contains("fn helper"));
+        assert_eq!(hover[1].kind.as_deref(), Some("markdown"));
+        assert_eq!(hover[2].kind, None);
+        assert_eq!(hover[2].value, "plain fallback");
+    }
+
+    #[test]
+    fn parse_locations_supports_location_and_location_link_shapes() {
+        let locations = parse_locations(Some(&json!([
+            {
+                "uri": "file:///tmp/demo/src/lib.rs",
+                "range": {
+                    "start": { "line": 5, "character": 4 },
+                    "end": { "line": 5, "character": 10 }
+                }
+            },
+            {
+                "targetUri": "file:///tmp/demo/src/lib.rs",
+                "targetSelectionRange": {
+                    "start": { "line": 1, "character": 7 },
+                    "end": { "line": 1, "character": 13 }
+                }
+            }
+        ])));
+
+        assert_eq!(locations.len(), 2);
+        assert!(locations[0].path.ends_with("/tmp/demo/src/lib.rs"));
+        assert_eq!(locations[0].line, 6);
+        assert_eq!(locations[0].column, 5);
+        assert_eq!(locations[1].line, 2);
+        assert_eq!(locations[1].end_column, 14);
+    }
+
+    #[test]
+    fn dedupe_locations_removes_exact_duplicates() {
+        let location = LspLocation {
+            path: "/tmp/demo/src/lib.rs".into(),
+            line: 7,
+            column: 5,
+            end_line: 7,
+            end_column: 11,
+        };
+
+        let deduped = dedupe_locations(vec![location.clone(), location.clone()]);
+
+        assert_eq!(deduped, vec![location]);
+    }
+
+    #[test]
     fn resolve_target_paths_expands_relative_paths_from_workspace_root() {
         let tempdir = tempdir().expect("tempdir");
         let root = tempdir.path();
@@ -986,6 +1370,28 @@ mod tests {
         assert!(envelope.analysis.symbols.is_empty());
         assert_eq!(
             envelope.analysis.error.as_deref(),
+            Some("No LSP server is configured for this file type yet.")
+        );
+    }
+
+    #[test]
+    fn inspect_document_position_marks_non_rust_files_as_unsupported() {
+        let service = LspService::new();
+        let envelope = service.inspect_document_position(LspDocumentPositionRequest {
+            root: "/tmp/workspace".into(),
+            path: "/tmp/workspace/README.md".into(),
+            line: 3,
+            column: 1,
+        });
+
+        assert_eq!(envelope.insight.status, LspAnalysisStatus::Unsupported);
+        assert_eq!(envelope.insight.line, 3);
+        assert_eq!(envelope.insight.column, 1);
+        assert!(envelope.insight.hover.is_empty());
+        assert!(envelope.insight.definitions.is_empty());
+        assert!(envelope.insight.references.is_empty());
+        assert_eq!(
+            envelope.insight.error.as_deref(),
             Some("No LSP server is configured for this file type yet.")
         );
     }

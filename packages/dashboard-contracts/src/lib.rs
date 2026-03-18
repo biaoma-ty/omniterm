@@ -635,6 +635,54 @@ pub struct LspDocumentAnalysisRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LspDocumentPositionRequest {
+    pub root: String,
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspHoverContent {
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub kind: Option<String>,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspLocation {
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+    pub end_line: u32,
+    pub end_column: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspDocumentPositionInsight {
+    pub status: LspAnalysisStatus,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub server_id: Option<String>,
+    pub root: String,
+    pub path: String,
+    pub line: u32,
+    pub column: u32,
+    pub generated_at: String,
+    #[serde(default)]
+    pub hover: Vec<LspHoverContent>,
+    #[serde(default)]
+    pub definitions: Vec<LspLocation>,
+    #[serde(default)]
+    pub references: Vec<LspLocation>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LspServersEnvelope {
     pub servers: Vec<LspServerInfo>,
 }
@@ -643,4 +691,10 @@ pub struct LspServersEnvelope {
 #[serde(rename_all = "camelCase")]
 pub struct LspDocumentAnalysisEnvelope {
     pub analysis: LspDocumentAnalysis,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspDocumentPositionEnvelope {
+    pub insight: LspDocumentPositionInsight,
 }

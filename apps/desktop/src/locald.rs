@@ -9,7 +9,8 @@ use dashboard_contracts::{
     AgentEventsEnvelope, AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope,
     AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionsEnvelope,
     CreateAgentSessionRequest, DashboardEnvelope, DashboardState, DashboardWorkspaceRequest,
-    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspServersEnvelope,
+    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspDocumentPositionEnvelope,
+    LspDocumentPositionRequest, LspServersEnvelope,
 };
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -28,6 +29,7 @@ pub enum LocaldResponse {
     Events(Result<AgentEventsEnvelope, String>),
     LspServers(Result<LspServersEnvelope, String>),
     LspAnalysis(Result<LspDocumentAnalysisEnvelope, String>),
+    LspInsight(Result<LspDocumentPositionEnvelope, String>),
 }
 
 pub struct LocaldBridge {
@@ -244,6 +246,14 @@ impl LocaldBridge {
         let url = format!("{}/api/lsp/documents/analyze", self.base_url);
         thread::spawn(move || {
             let _ = sender.send(LocaldResponse::LspAnalysis(http_post_json(&url, &request)));
+        });
+    }
+
+    pub fn request_lsp_insight(&self, request: LspDocumentPositionRequest) {
+        let sender = self.response_tx.clone();
+        let url = format!("{}/api/lsp/documents/inspect", self.base_url);
+        thread::spawn(move || {
+            let _ = sender.send(LocaldResponse::LspInsight(http_post_json(&url, &request)));
         });
     }
 }

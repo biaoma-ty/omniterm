@@ -14,7 +14,8 @@ use dashboard_contracts::{
     AgentEventsEnvelope, AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope,
     AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionsEnvelope,
     CreateAgentSessionRequest, DashboardEnvelope, DashboardState, DashboardWorkspaceRequest,
-    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspServersEnvelope,
+    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspDocumentPositionEnvelope,
+    LspDocumentPositionRequest, LspServersEnvelope,
 };
 use dashboard_runtime::{DashboardAction, RuntimeStore};
 use lsp::LspService;
@@ -93,6 +94,10 @@ fn base_router() -> Router<AppState> {
         )
         .route("/api/lsp/servers", get(list_lsp_servers))
         .route("/api/lsp/documents/analyze", post(analyze_lsp_document))
+        .route(
+            "/api/lsp/documents/inspect",
+            post(inspect_lsp_document_position),
+        )
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -297,6 +302,18 @@ async fn analyze_lsp_document(
     let envelope = tokio::task::spawn_blocking(move || service.analyze_document(request))
         .await
         .map_err(|error| internal_error(format!("Failed to join LSP analysis task: {error}")))?;
+
+    Ok(Json(envelope))
+}
+
+async fn inspect_lsp_document_position(
+    State(state): State<AppState>,
+    Json(request): Json<LspDocumentPositionRequest>,
+) -> Result<Json<LspDocumentPositionEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let service = state.lsp_service;
+    let envelope = tokio::task::spawn_blocking(move || service.inspect_document_position(request))
+        .await
+        .map_err(|error| internal_error(format!("Failed to join LSP inspect task: {error}")))?;
 
     Ok(Json(envelope))
 }

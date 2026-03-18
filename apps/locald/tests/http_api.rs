@@ -11,7 +11,8 @@ use dashboard_contracts::{
     AgentSessionInputRequest, AgentSessionProviderConfig, AgentSessionStatus,
     AgentSessionsEnvelope, CreateAgentSessionRequest, DashboardEnvelope, DashboardState,
     DashboardWorkspaceRequest, LspAnalysisStatus, LspDocumentAnalysisEnvelope,
-    LspDocumentAnalysisRequest, LspServersEnvelope,
+    LspDocumentAnalysisRequest, LspDocumentPositionEnvelope, LspDocumentPositionRequest,
+    LspServersEnvelope,
 };
 use tempfile::tempdir;
 use tower::util::ServiceExt;
@@ -401,4 +402,40 @@ async fn lsp_document_analysis_endpoint_returns_real_symbols_for_rust_file() {
         .symbols
         .iter()
         .any(|symbol| symbol.name == "NexusDesktopApp"));
+}
+
+#[tokio::test]
+async fn lsp_document_inspect_endpoint_returns_hover_and_locations_for_rust_file() {
+    let app = omniterm_locald::build_test_app();
+    let root = repo_root();
+    let target = root.join("apps").join("desktop").join("src").join("app.rs");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/lsp/documents/inspect")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&LspDocumentPositionRequest {
+                        root: root.display().to_string(),
+                        path: target.display().to_string(),
+                        line: 865,
+                        column: 46,
+                    })
+                    .expect("inspect body"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("inspect response");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let envelope: LspDocumentPositionEnvelope = response_json(response).await;
+    assert_eq!(envelope.insight.status, LspAnalysisStatus::Ready);
+    assert_eq!(envelope.insight.server_id.as_deref(), Some("rust-analyzer"));
+    assert_eq!(envelope.insight.path, target.display().to_string());
+    assert_eq!(envelope.insight.line, 865);
+    assert_eq!(envelope.insight.column, 46);
+    assert!(envelope.insight.error.is_none());
 }
