@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::locald::{LocaldBridge, LocaldResponse};
 use crate::settings::{AgentSettings, AgentSettingsStore};
-use crate::workspaces::RecentWorkspaces;
+use crate::workspaces::{RecentWorkspaces, WorkspaceEntry};
 use dashboard_contracts::{
     AgentApprovalPolicy, AgentEvent, AgentEventKind, AgentExecutionPolicy, AgentProvider,
     AgentProviderKind, AgentProviderTestRequest, AgentProviderTestResult, AgentSession,
@@ -645,9 +645,34 @@ impl NexusDesktopApp {
         self.switch_workspace(PathBuf::from(workspace_root));
     }
 
+    fn toggle_workspace_pin(&mut self, workspace_root: &str) {
+        if let Err(error) = self.recent_workspaces.toggle_pinned(workspace_root) {
+            self.error = Some(error);
+        } else {
+            self.error = None;
+        }
+    }
+
+    fn forget_workspace(&mut self, workspace_root: &str) {
+        if let Err(error) = self.recent_workspaces.remove(workspace_root) {
+            self.error = Some(error);
+        } else {
+            self.error = None;
+        }
+    }
+
+    fn prune_missing_workspaces(&mut self) {
+        match self.recent_workspaces.prune_missing() {
+            Ok(_) => self.error = None,
+            Err(error) => self.error = Some(error),
+        }
+    }
+
     fn clear_recent_workspaces(&mut self) {
         if let Err(error) = self.recent_workspaces.clear() {
             self.error = Some(error);
+        } else {
+            self.error = None;
         }
     }
 
@@ -1213,30 +1238,37 @@ impl NexusDesktopApp {
                                 let current_root = self
                                     .current_workspace_root()
                                     .map(|path| path.display().to_string());
-                                for workspace_root in self.recent_workspaces.entries().to_vec() {
+                                for entry in self.recent_workspaces.entries().to_vec() {
                                     let is_current =
                                         current_root.as_deref().is_some_and(|current| {
-                                            same_workspace_path(current, &workspace_root)
+                                            same_workspace_path(current, &entry.path)
                                         });
+                                    let missing = !entry.exists();
                                     let label = if is_current {
-                                        format!("✓ {workspace_root}")
+                                        format!("✓ {} · {}", entry.name, entry.path)
+                                    } else if missing {
+                                        format!("{} · {} [missing]", entry.name, entry.path)
                                     } else {
-                                        workspace_root.clone()
+                                        format!("{} · {}", entry.name, entry.path)
                                     };
                                     if ui
                                         .add_enabled(
-                                            !is_current,
-                                            Button::new(
-                                                RichText::new(label)
-                                                    .monospace()
-                                                    .color(if is_current { CYAN } else { SOFT }),
-                                            )
+                                            !is_current && !missing,
+                                            Button::new(RichText::new(label).monospace().color(
+                                                if is_current {
+                                                    CYAN
+                                                } else if missing {
+                                                    DIM
+                                                } else {
+                                                    SOFT
+                                                },
+                                            ))
                                             .fill(Color32::TRANSPARENT)
                                             .stroke(Stroke::new(1.0, BORDER)),
                                         )
                                         .clicked()
                                     {
-                                        self.switch_to_recent_workspace(&workspace_root);
+                                        self.switch_to_recent_workspace(&entry.path);
                                         ui.close_menu();
                                     }
                                 }
@@ -3212,33 +3244,41 @@ impl NexusDesktopApp {
                 let current_root = self
                     .current_workspace_root()
                     .map(|path| path.display().to_string());
-                for workspace_root in self.recent_workspaces.entries().to_vec() {
-                    let is_current = current_root
-                        .as_deref()
-                        .is_some_and(|current| same_workspace_path(current, &workspace_root));
-                    panel_card(ui, tint(CYAN, 0.03), Some(BORDER), |ui| {
-                        ui.horizontal(|ui| {
-                            chip(
-                                ui,
-                                if is_current { "current" } else { "recent" },
-                                if is_current { CYAN } else { BLUE },
-                            );
-                            ui.label(RichText::new(&workspace_root).monospace().color(SOFT));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(!is_current, chip_button("Switch", CYAN))
-                                    .clicked()
-                                {
-                                    self.switch_to_recent_workspace(&workspace_root);
-                                }
-                            });
-                        });
+                let entries = self.recent_workspaces.entries().to_vec();
+                let pinned_count = entries.iter().filter(|entry| entry.pinned).count();
+                let missing_count = entries.iter().filter(|entry| !entry.exists()).count();
+                ui.horizontal_wrapped(|ui| {
+                    chip(ui, &format!("{} saved", entries.len()), BLUE);
+                    chip(ui, &format!("{} pinned", pinned_count), CYAN);
+                    if missing_count > 0 {
+                        chip(ui, &format!("{} missing", missing_count), ROSE);
+                    }
+                });
+                ui.add_space(8.0);
+                for entry in entries {
+                    workspace_manager_entry(ui, &entry, current_root.as_deref(), |action| {
+                        match action {
+                            WorkspaceEntryAction::Switch => {
+                                self.switch_to_recent_workspace(&entry.path);
+                            }
+                            WorkspaceEntryAction::TogglePin => {
+                                self.toggle_workspace_pin(&entry.path);
+                            }
+                            WorkspaceEntryAction::Forget => {
+                                self.forget_workspace(&entry.path);
+                            }
+                        }
                     });
                     ui.add_space(6.0);
                 }
-                if ui.add(chip_button("Clear Recent", MUTED)).clicked() {
-                    self.clear_recent_workspaces();
-                }
+                ui.horizontal(|ui| {
+                    if ui.add(chip_button("Prune Missing", ROSE)).clicked() {
+                        self.prune_missing_workspaces();
+                    }
+                    if ui.add(chip_button("Clear All", MUTED)).clicked() {
+                        self.clear_recent_workspaces();
+                    }
+                });
             }
         });
 
@@ -4138,6 +4178,68 @@ fn summary_metric(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     ui.vertical_centered(|ui| {
         ui.label(RichText::new(value).size(20.0).strong().color(color));
         ui.label(RichText::new(label).monospace().color(DIM));
+    });
+}
+
+enum WorkspaceEntryAction {
+    Switch,
+    TogglePin,
+    Forget,
+}
+
+fn workspace_manager_entry(
+    ui: &mut Ui,
+    entry: &WorkspaceEntry,
+    current_root: Option<&str>,
+    mut on_action: impl FnMut(WorkspaceEntryAction),
+) {
+    let is_current = current_root.is_some_and(|current| same_workspace_path(current, &entry.path));
+    let missing = !entry.exists();
+    let accent = if is_current {
+        CYAN
+    } else if missing {
+        ROSE
+    } else if entry.pinned {
+        VIOLET
+    } else {
+        BLUE
+    };
+
+    panel_card(ui, tint(accent, 0.05), Some(tint(accent, 0.18)), |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    chip(ui, if is_current { "current" } else { "saved" }, accent);
+                    if entry.pinned {
+                        chip(ui, "pinned", VIOLET);
+                    }
+                    if missing {
+                        chip(ui, "missing", ROSE);
+                    }
+                    ui.label(RichText::new(&entry.name).monospace().strong().color(TEXT));
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(&entry.path).monospace().color(SOFT));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(chip_button("Forget", MUTED)).clicked() {
+                    on_action(WorkspaceEntryAction::Forget);
+                }
+                let pin_label = if entry.pinned { "Unpin" } else { "Pin" };
+                if ui.add(chip_button(pin_label, VIOLET)).clicked() {
+                    on_action(WorkspaceEntryAction::TogglePin);
+                }
+                if ui
+                    .add_enabled(
+                        !is_current && !missing,
+                        chip_button("Switch", if is_current { DIM } else { CYAN }),
+                    )
+                    .clicked()
+                {
+                    on_action(WorkspaceEntryAction::Switch);
+                }
+            });
+        });
     });
 }
 
