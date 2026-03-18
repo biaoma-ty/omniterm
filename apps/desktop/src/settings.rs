@@ -18,6 +18,8 @@ pub struct AgentSettings {
     #[serde(default = "default_true")]
     pub confirm_before_new_session: bool,
     #[serde(default)]
+    pub require_run_approval: bool,
+    #[serde(default)]
     pub selected_provider_id: Option<String>,
     #[serde(default)]
     pub cli_command: String,
@@ -37,6 +39,7 @@ impl Default for AgentSettings {
             allow_cli_provider: true,
             allow_api_provider: true,
             confirm_before_new_session: true,
+            require_run_approval: false,
             selected_provider_id: None,
             cli_command: String::new(),
             api_base_url: default_api_base_url(),
@@ -239,6 +242,7 @@ mod tests {
             allow_cli_provider: false,
             allow_api_provider: true,
             confirm_before_new_session: false,
+            require_run_approval: true,
             selected_provider_id: Some("api-remote".into()),
             cli_command: "claude -p".into(),
             api_base_url: "https://example.invalid/v1".into(),
@@ -271,6 +275,7 @@ mod tests {
   "allowCliProvider": true,
   "allowApiProvider": true,
   "confirmBeforeNewSession": true,
+  "requireRunApproval": false,
   "selectedProviderId": "api-remote",
   "cliCommand": "",
   "apiBaseUrl": "https://api.openai.com/v1",

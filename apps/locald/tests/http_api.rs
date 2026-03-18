@@ -7,12 +7,12 @@ use std::time::Duration;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use dashboard_contracts::{
-    AgentProviderTestRequest, AgentProviderTestResult, AgentSessionEnvelope,
-    AgentSessionInputRequest, AgentSessionProviderConfig, AgentSessionStatus,
-    AgentSessionsEnvelope, CreateAgentSessionRequest, DashboardEnvelope, DashboardState,
-    DashboardWorkspaceRequest, LspAnalysisStatus, LspDocumentAnalysisEnvelope,
-    LspDocumentAnalysisRequest, LspDocumentPositionEnvelope, LspDocumentPositionRequest,
-    LspServersEnvelope,
+    AgentApprovalPolicy, AgentExecutionPolicy, AgentProviderTestRequest, AgentProviderTestResult,
+    AgentSessionApprovalRequest, AgentSessionEnvelope, AgentSessionInputRequest,
+    AgentSessionProviderConfig, AgentSessionStatus, AgentSessionsEnvelope,
+    CreateAgentSessionRequest, DashboardEnvelope, DashboardState, DashboardWorkspaceRequest,
+    LspAnalysisStatus, LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest,
+    LspDocumentPositionEnvelope, LspDocumentPositionRequest, LspServersEnvelope,
 };
 use tempfile::tempdir;
 use tower::util::ServiceExt;
@@ -247,6 +247,7 @@ async fn agent_session_http_flow_round_trips_api_provider() {
                             auth_env: Some("OMNITERM_TEST_TOKEN".into()),
                             api_key: Some("test-key".into()),
                         }),
+                        execution_policy: None,
                     })
                     .expect("create session body"),
                 ))
@@ -327,6 +328,135 @@ async fn agent_session_http_flow_round_trips_api_provider() {
     assert!(updated.events.iter().any(|event| {
         event.role.as_deref() == Some("assistant")
             && event.text.as_deref() == Some("Drafted response is ready.")
+    }));
+}
+
+#[tokio::test]
+async fn agent_session_http_flow_requires_and_resolves_approval() {
+    let app = omniterm_locald::build_test_app();
+    let tempdir = tempdir().expect("tempdir");
+    let base_url = spawn_mock_http_server(
+        "/v1/chat/completions",
+        r#"{"choices":[{"message":{"content":"Approved run completed."}}]}"#,
+    );
+
+    let create_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/agent/sessions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&CreateAgentSessionRequest {
+                        provider_id: "api-remote".into(),
+                        prompt: String::new(),
+                        title: None,
+                        cwd: Some(tempdir.path().display().to_string()),
+                        model: Some("gpt-test".into()),
+                        provider_config: Some(AgentSessionProviderConfig {
+                            command: None,
+                            base_url: Some(base_url),
+                            auth_env: Some("OMNITERM_TEST_TOKEN".into()),
+                            api_key: Some("test-key".into()),
+                        }),
+                        execution_policy: Some(AgentExecutionPolicy {
+                            approval_policy: AgentApprovalPolicy::Manual,
+                            allow_local_cli: true,
+                            allow_remote_api: true,
+                        }),
+                    })
+                    .expect("create session body"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("create session response");
+    assert_eq!(create_response.status(), StatusCode::CREATED);
+    let created: AgentSessionEnvelope = response_json(create_response).await;
+
+    let input_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/agent/sessions/{}/input", created.session.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&AgentSessionInputRequest {
+                        text: "Need approval".into(),
+                    })
+                    .expect("input body"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("submit input response");
+    assert_eq!(input_response.status(), StatusCode::OK);
+
+    let awaiting: AgentSessionEnvelope = response_json(input_response).await;
+    assert_eq!(
+        awaiting.session.status,
+        AgentSessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        awaiting
+            .session
+            .pending_approval
+            .as_ref()
+            .map(|pending| pending.input.as_str()),
+        Some("Need approval")
+    );
+
+    let approve_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/agent/sessions/{}/approve",
+                    created.session.id
+                ))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&AgentSessionApprovalRequest { approved: true })
+                        .expect("approval body"),
+                ))
+                .unwrap(),
+        )
+        .await
+        .expect("approve response");
+    assert_eq!(approve_response.status(), StatusCode::OK);
+
+    let mut updated: AgentSessionEnvelope = response_json(approve_response).await;
+    for _ in 0..80 {
+        if updated.session.status == AgentSessionStatus::WaitingInput
+            && updated
+                .events
+                .iter()
+                .any(|event| event.text.as_deref() == Some("Approved run completed."))
+        {
+            break;
+        }
+
+        thread::sleep(Duration::from_millis(25));
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/agent/sessions/{}", created.session.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("get updated session");
+        updated = response_json(response).await;
+    }
+
+    assert!(updated.session.pending_approval.is_none());
+    assert!(updated.events.iter().any(|event| {
+        event.role.as_deref() == Some("assistant")
+            && event.text.as_deref() == Some("Approved run completed.")
     }));
 }
 

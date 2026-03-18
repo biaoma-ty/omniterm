@@ -7,15 +7,16 @@ use crate::locald::{LocaldBridge, LocaldResponse};
 use crate::settings::{AgentSettings, AgentSettingsStore};
 use crate::workspaces::RecentWorkspaces;
 use dashboard_contracts::{
-    AgentEvent, AgentEventKind, AgentProvider, AgentProviderKind, AgentProviderTestRequest,
-    AgentProviderTestResult, AgentSession, AgentSessionInputRequest, AgentSessionProviderConfig,
-    AgentSessionStatus, CodeLine, CoverageAnalysisItem, CoverageFile, CoverageSummary,
-    CreateAgentSessionRequest, DashboardConnection, DashboardState, DashboardTask, DashboardTest,
-    DebugSession, DetailPanelState, LspAnalysisStatus, LspDiagnostic, LspDiagnosticSeverity,
-    LspDocumentAnalysis, LspDocumentAnalysisRequest, LspDocumentPositionInsight,
-    LspDocumentPositionRequest, LspDocumentSymbol, LspHoverContent, LspLocation, LspServerInfo,
-    PipelineStep, ReviewItem, TaskLiveMetric, TaskTestSnapshot, TestCodeLine, WorkspaceBranch,
-    WorkspaceIssue, WorkspaceMilestone, WorkspacePullRequest,
+    AgentApprovalPolicy, AgentEvent, AgentEventKind, AgentExecutionPolicy, AgentProvider,
+    AgentProviderKind, AgentProviderTestRequest, AgentProviderTestResult, AgentSession,
+    AgentSessionInputRequest, AgentSessionProviderConfig, AgentSessionStatus, CodeLine,
+    CoverageAnalysisItem, CoverageFile, CoverageSummary, CreateAgentSessionRequest,
+    DashboardConnection, DashboardState, DashboardTask, DashboardTest, DebugSession,
+    DetailPanelState, LspAnalysisStatus, LspDiagnostic, LspDiagnosticSeverity, LspDocumentAnalysis,
+    LspDocumentAnalysisRequest, LspDocumentPositionInsight, LspDocumentPositionRequest,
+    LspDocumentSymbol, LspHoverContent, LspLocation, LspServerInfo, PipelineStep, ReviewItem,
+    TaskLiveMetric, TaskTestSnapshot, TestCodeLine, WorkspaceBranch, WorkspaceIssue,
+    WorkspaceMilestone, WorkspacePullRequest,
 };
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, CentralPanel, Color32, Context, DragValue, FontFamily,
@@ -483,6 +484,18 @@ impl NexusDesktopApp {
         }
     }
 
+    fn current_execution_policy(&self) -> AgentExecutionPolicy {
+        AgentExecutionPolicy {
+            approval_policy: if self.agent_settings.require_run_approval {
+                AgentApprovalPolicy::Manual
+            } else {
+                AgentApprovalPolicy::Auto
+            },
+            allow_local_cli: self.agent_settings.allow_cli_provider,
+            allow_remote_api: self.agent_settings.allow_api_provider,
+        }
+    }
+
     fn request_selected_provider_test(&mut self) {
         let Some(provider) = self.selected_provider().cloned() else {
             self.error = Some("No AI provider is selected.".into());
@@ -520,6 +533,7 @@ impl NexusDesktopApp {
             cwd: Some(self.agent_cwd()),
             model: self.current_provider_model(&provider),
             provider_config: self.current_provider_config(&provider),
+            execution_policy: Some(self.current_execution_policy()),
         });
         self.error = None;
     }
@@ -1460,6 +1474,12 @@ impl NexusDesktopApp {
                                         "Confirm before new session",
                                     )
                                     .changed();
+                                settings_changed |= ui
+                                    .checkbox(
+                                        &mut self.agent_settings.require_run_approval,
+                                        "Require approval before run",
+                                    )
+                                    .changed();
                             });
 
                             if let Some(provider) = self.selected_provider().cloned() {
@@ -1639,6 +1659,35 @@ impl NexusDesktopApp {
                                         .monospace()
                                         .color(DIM),
                                 );
+                                if let Some(pending) = session.pending_approval.clone() {
+                                    ui.add_space(10.0);
+                                    panel_card(ui, tint(GOLD, 0.08), Some(tint(GOLD, 0.20)), |ui| {
+                                        ui.label(
+                                            RichText::new("Approval Required")
+                                                .monospace()
+                                                .color(GOLD)
+                                                .strong(),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(&pending.summary).monospace().color(SOFT));
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(&pending.reason).monospace().color(DIM));
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new(&pending.input).monospace().color(SOFT));
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            if ui.add(chip_button("Approve Run", CYAN)).clicked() {
+                                                self.agent.session_in_flight = true;
+                                                self.locald.resolve_session_approval(&session.id, true);
+                                            }
+                                            if ui.add(chip_button("Reject", MUTED)).clicked() {
+                                                self.agent.session_in_flight = true;
+                                                self.locald
+                                                    .resolve_session_approval(&session.id, false);
+                                            }
+                                        });
+                                    });
+                                }
                             } else {
                                 ui.label(RichText::new("No active AI session").strong().color(TEXT));
                                 ui.add_space(4.0);
@@ -1703,6 +1752,7 @@ impl NexusDesktopApp {
             AgentEventKind::Input => (CYAN, "user"),
             AgentEventKind::Message => (VIOLET, event.role.as_deref().unwrap_or("assistant")),
             AgentEventKind::Status => (GOLD, "status"),
+            AgentEventKind::ApprovalRequired => (GOLD, "approval"),
             AgentEventKind::Error => (ROSE, "error"),
             AgentEventKind::System => (BLUE, "system"),
         };
@@ -1742,7 +1792,12 @@ impl NexusDesktopApp {
                 .agent
                 .session
                 .as_ref()
-                .map(|session| matches!(session.status, AgentSessionStatus::Running))
+                .map(|session| {
+                    matches!(
+                        session.status,
+                        AgentSessionStatus::Running | AgentSessionStatus::AwaitingApproval
+                    )
+                })
                 .unwrap_or(false);
         let send_label = if self.agent.session.is_none() {
             "Start Session"
@@ -4185,6 +4240,7 @@ fn workspace_status_color(status: &str) -> Color32 {
         "synced" | "done" => LIME,
         "active" | "in_progress" | "open" | "current" => CYAN,
         "review" | "approved" | "merged" => BLUE,
+        "awaitingApproval" => GOLD,
         "draft" | "queued" => VIOLET,
         "blocked" | "stale" => ROSE,
         "ahead" => ORANGE,
@@ -4215,6 +4271,7 @@ fn agent_session_status_label(status: AgentSessionStatus) -> &'static str {
     match status {
         AgentSessionStatus::Queued => "queued",
         AgentSessionStatus::Ready => "ready",
+        AgentSessionStatus::AwaitingApproval => "awaitingApproval",
         AgentSessionStatus::Running => "running",
         AgentSessionStatus::WaitingInput => "waitingInput",
         AgentSessionStatus::Completed => "completed",

@@ -384,9 +384,53 @@ pub enum AgentTransport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum AgentApprovalPolicy {
+    Auto,
+    Manual,
+}
+
+impl Default for AgentApprovalPolicy {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentExecutionPolicy {
+    #[serde(default)]
+    pub approval_policy: AgentApprovalPolicy,
+    #[serde(default = "default_true")]
+    pub allow_local_cli: bool,
+    #[serde(default = "default_true")]
+    pub allow_remote_api: bool,
+}
+
+impl Default for AgentExecutionPolicy {
+    fn default() -> Self {
+        Self {
+            approval_policy: AgentApprovalPolicy::Auto,
+            allow_local_cli: true,
+            allow_remote_api: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPendingApproval {
+    pub summary: String,
+    pub reason: String,
+    pub requested_at: String,
+    pub input: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum AgentSessionStatus {
     Queued,
     Ready,
+    AwaitingApproval,
     Running,
     WaitingInput,
     Completed,
@@ -399,6 +443,7 @@ pub enum AgentSessionStatus {
 pub enum AgentEventKind {
     Status,
     System,
+    ApprovalRequired,
     Input,
     Message,
     Error,
@@ -451,6 +496,10 @@ pub struct AgentSession {
     pub created_at: String,
     pub updated_at: String,
     pub prompt: String,
+    #[serde(default)]
+    pub execution_policy: AgentExecutionPolicy,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pending_approval: Option<AgentPendingApproval>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub last_error: Option<String>,
 }
@@ -483,12 +532,20 @@ pub struct CreateAgentSessionRequest {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub provider_config: Option<AgentSessionProviderConfig>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub execution_policy: Option<AgentExecutionPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSessionInputRequest {
     pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionApprovalRequest {
+    pub approved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -697,4 +754,8 @@ pub struct LspDocumentAnalysisEnvelope {
 #[serde(rename_all = "camelCase")]
 pub struct LspDocumentPositionEnvelope {
     pub insight: LspDocumentPositionInsight,
+}
+
+fn default_true() -> bool {
+    true
 }

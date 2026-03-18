@@ -12,10 +12,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use dashboard_contracts::{
     AgentEventsEnvelope, AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope,
-    AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionsEnvelope,
-    CreateAgentSessionRequest, DashboardEnvelope, DashboardState, DashboardWorkspaceRequest,
-    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspDocumentPositionEnvelope,
-    LspDocumentPositionRequest, LspServersEnvelope,
+    AgentSessionApprovalRequest, AgentSessionEnvelope, AgentSessionInputRequest,
+    AgentSessionsEnvelope, CreateAgentSessionRequest, DashboardEnvelope, DashboardState,
+    DashboardWorkspaceRequest, LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest,
+    LspDocumentPositionEnvelope, LspDocumentPositionRequest, LspServersEnvelope,
 };
 use dashboard_runtime::{DashboardAction, RuntimeStore};
 use lsp::LspService;
@@ -87,6 +87,10 @@ fn base_router() -> Router<AppState> {
         .route(
             "/api/agent/sessions/{session_id}/input",
             post(submit_agent_session_input),
+        )
+        .route(
+            "/api/agent/sessions/{session_id}/approve",
+            post(resolve_agent_session_approval),
         )
         .route(
             "/api/agent/sessions/{session_id}/cancel",
@@ -286,6 +290,19 @@ async fn cancel_agent_session(
         .agent_service
         .cancel_session(&session_id)
         .map_err(not_found)?;
+
+    Ok(Json(envelope))
+}
+
+async fn resolve_agent_session_approval(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Json(request): Json<AgentSessionApprovalRequest>,
+) -> Result<Json<AgentSessionEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let envelope = state
+        .agent_service
+        .resolve_approval(&session_id, request)
+        .map_err(invalid_request)?;
 
     Ok(Json(envelope))
 }

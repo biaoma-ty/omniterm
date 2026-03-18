@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use dashboard_contracts::{
     AgentEventsEnvelope, AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope,
-    AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionsEnvelope,
-    CreateAgentSessionRequest, DashboardEnvelope, DashboardState, DashboardWorkspaceRequest,
-    LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest, LspDocumentPositionEnvelope,
-    LspDocumentPositionRequest, LspServersEnvelope,
+    AgentSessionApprovalRequest, AgentSessionEnvelope, AgentSessionInputRequest,
+    AgentSessionsEnvelope, CreateAgentSessionRequest, DashboardEnvelope, DashboardState,
+    DashboardWorkspaceRequest, LspDocumentAnalysisEnvelope, LspDocumentAnalysisRequest,
+    LspDocumentPositionEnvelope, LspDocumentPositionRequest, LspServersEnvelope,
 };
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -219,6 +219,15 @@ impl LocaldBridge {
         let url = format!("{}/api/agent/sessions/{session_id}/cancel", self.base_url);
         thread::spawn(move || {
             let _ = sender.send(LocaldResponse::Session(http_post_json(&url, &EmptyBody {})));
+        });
+    }
+
+    pub fn resolve_session_approval(&self, session_id: &str, approved: bool) {
+        let sender = self.response_tx.clone();
+        let url = format!("{}/api/agent/sessions/{session_id}/approve", self.base_url);
+        let request = AgentSessionApprovalRequest { approved };
+        thread::spawn(move || {
+            let _ = sender.send(LocaldResponse::Session(http_post_json(&url, &request)));
         });
     }
 

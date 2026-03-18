@@ -9,8 +9,9 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashboard_contracts::{
-    AgentEvent, AgentEventKind, AgentEventsEnvelope, AgentProvider, AgentProviderKind,
-    AgentProviderTestRequest, AgentProviderTestResult, AgentProvidersEnvelope, AgentSession,
+    AgentApprovalPolicy, AgentEvent, AgentEventKind, AgentEventsEnvelope, AgentExecutionPolicy,
+    AgentPendingApproval, AgentProvider, AgentProviderKind, AgentProviderTestRequest,
+    AgentProviderTestResult, AgentProvidersEnvelope, AgentSession, AgentSessionApprovalRequest,
     AgentSessionEnvelope, AgentSessionInputRequest, AgentSessionProviderConfig, AgentSessionStatus,
     AgentSessionsEnvelope, AgentTransport, CreateAgentSessionRequest,
 };
@@ -38,6 +39,7 @@ struct SessionRecord {
     provider_config: AgentSessionProviderConfig,
     events: Vec<AgentEvent>,
     cli_state: Option<CliSessionState>,
+    pending_input: Option<String>,
 }
 
 struct ActiveProcess {
@@ -135,6 +137,8 @@ impl AgentService {
     ) -> Result<AgentSessionEnvelope, String> {
         let provider = self.resolve_provider(&request.provider_id)?;
         let cwd = resolve_cwd(request.cwd.as_deref())?;
+        let execution_policy = request.execution_policy.clone().unwrap_or_default();
+        ensure_provider_allowed(&provider, &execution_policy)?;
         let title = request
             .title
             .clone()
@@ -159,6 +163,8 @@ impl AgentService {
                 created_at: created_at.clone(),
                 updated_at: created_at,
                 prompt: request.prompt.clone(),
+                execution_policy,
+                pending_approval: None,
                 last_error: None,
             },
             provider,
@@ -172,6 +178,7 @@ impl AgentService {
             ),
             events: Vec::new(),
             cli_state: None,
+            pending_input: None,
         };
 
         append_status_event(
@@ -271,7 +278,7 @@ impl AgentService {
         session_id: &str,
         input: AgentSessionInputRequest,
     ) -> Result<AgentSessionEnvelope, String> {
-        let provider_kind = {
+        let (provider_kind, approval_queued) = {
             let mut sessions = self
                 .inner
                 .sessions
@@ -298,6 +305,15 @@ impl AgentService {
                 ));
             }
 
+            if matches!(record.session.status, AgentSessionStatus::AwaitingApproval) {
+                return Err(format!(
+                    "Agent session {} is waiting for approval. Approve or reject the pending run before sending more input.",
+                    record.session.id
+                ));
+            }
+
+            ensure_provider_allowed(&record.provider, &record.session.execution_policy)?;
+
             append_event(
                 &self.inner.next_event_id,
                 record,
@@ -306,25 +322,80 @@ impl AgentService {
                 Some(input.text.clone()),
                 None,
             );
-            record.provider.kind
+
+            if requires_run_approval(record) {
+                queue_pending_approval(&self.inner.next_event_id, record, input.text.clone());
+                (record.provider.kind, true)
+            } else {
+                (record.provider.kind, false)
+            }
         };
 
-        match provider_kind {
-            AgentProviderKind::Cli => {
-                let run =
-                    self.inner
-                        .cli_provider
-                        .prepare_run(&self.inner, session_id, input.text)?;
-                self.start_cli_run(run)?;
-            }
-            AgentProviderKind::Api => {
-                self.inner.api_provider.submit_input(
+        if approval_queued {
+            return self.get_session(session_id);
+        }
+
+        self.start_provider_run(session_id, provider_kind, input.text)?;
+
+        self.get_session(session_id)
+    }
+
+    pub fn resolve_approval(
+        &self,
+        session_id: &str,
+        request: AgentSessionApprovalRequest,
+    ) -> Result<AgentSessionEnvelope, String> {
+        let (provider_kind, pending_input) = {
+            let mut sessions = self
+                .inner
+                .sessions
+                .write()
+                .expect("agent sessions lock poisoned");
+            let record = sessions
+                .get_mut(session_id)
+                .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
+            let pending = record.session.pending_approval.take().ok_or_else(|| {
+                format!(
+                    "Agent session {} does not have a pending approval.",
+                    record.session.id
+                )
+            })?;
+            let pending_input = record
+                .pending_input
+                .take()
+                .unwrap_or_else(|| pending.input.clone());
+
+            if request.approved {
+                append_event(
                     &self.inner.next_event_id,
-                    &self.inner,
-                    session_id,
-                    input.text,
-                )?;
+                    record,
+                    AgentEventKind::System,
+                    None,
+                    Some("Execution approved.".into()),
+                    Some(pending.summary),
+                );
+                (record.provider.kind, Some(pending_input))
+            } else {
+                append_event(
+                    &self.inner.next_event_id,
+                    record,
+                    AgentEventKind::System,
+                    None,
+                    Some("Execution rejected.".into()),
+                    Some(pending.reason),
+                );
+                append_status_event(
+                    &self.inner.next_event_id,
+                    record,
+                    AgentSessionStatus::WaitingInput,
+                    "Awaiting the next approved input.",
+                );
+                (record.provider.kind, None)
             }
+        };
+
+        if let Some(input) = pending_input {
+            self.start_provider_run(session_id, provider_kind, input)?;
         }
 
         self.get_session(session_id)
@@ -467,6 +538,94 @@ impl AgentService {
 
         Ok(())
     }
+
+    fn start_provider_run(
+        &self,
+        session_id: &str,
+        provider_kind: AgentProviderKind,
+        input: String,
+    ) -> Result<(), String> {
+        match provider_kind {
+            AgentProviderKind::Cli => {
+                let run = self
+                    .inner
+                    .cli_provider
+                    .prepare_run(&self.inner, session_id, input)?;
+                self.start_cli_run(run)?;
+            }
+            AgentProviderKind::Api => {
+                self.inner.api_provider.submit_input(
+                    &self.inner.next_event_id,
+                    &self.inner,
+                    session_id,
+                    input,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn ensure_provider_allowed(
+    provider: &AgentProvider,
+    policy: &AgentExecutionPolicy,
+) -> Result<(), String> {
+    match provider.kind {
+        AgentProviderKind::Cli if !policy.allow_local_cli => {
+            Err("Execution policy blocks local CLI runs for this session.".into())
+        }
+        AgentProviderKind::Api if !policy.allow_remote_api => {
+            Err("Execution policy blocks remote API runs for this session.".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn requires_run_approval(record: &SessionRecord) -> bool {
+    matches!(
+        record.session.execution_policy.approval_policy,
+        AgentApprovalPolicy::Manual
+    )
+}
+
+fn queue_pending_approval(next_event_id: &AtomicU64, record: &mut SessionRecord, input: String) {
+    let summary = match record.provider.kind {
+        AgentProviderKind::Cli => format!("Launch local CLI inside `{}`.", record.session.cwd),
+        AgentProviderKind::Api => {
+            format!("Send prompt to remote API from `{}`.", record.session.cwd)
+        }
+    };
+    let reason: String = match record.provider.kind {
+        AgentProviderKind::Cli => {
+            "This prompt will run a real local CLI command with repository access.".into()
+        }
+        AgentProviderKind::Api => {
+            "This prompt will send prompt content to the configured remote API.".into()
+        }
+    };
+
+    record.pending_input = Some(input.clone());
+    record.session.pending_approval = Some(AgentPendingApproval {
+        summary: summary.clone(),
+        reason: reason.clone(),
+        requested_at: now_timestamp(),
+        input,
+    });
+    append_event(
+        next_event_id,
+        record,
+        AgentEventKind::ApprovalRequired,
+        None,
+        Some("Run approval is required before execution can start.".into()),
+        Some(summary),
+    );
+    append_status_event(
+        next_event_id,
+        record,
+        AgentSessionStatus::AwaitingApproval,
+        &reason,
+    );
 }
 
 impl AgentServiceInner {
@@ -1757,6 +1916,7 @@ fn status_label(status: AgentSessionStatus) -> &'static str {
     match status {
         AgentSessionStatus::Queued => "queued",
         AgentSessionStatus::Ready => "ready",
+        AgentSessionStatus::AwaitingApproval => "awaitingApproval",
         AgentSessionStatus::Running => "running",
         AgentSessionStatus::WaitingInput => "waitingInput",
         AgentSessionStatus::Completed => "completed",
@@ -1837,6 +1997,15 @@ mod tests {
                 auth_env: Some("OMNITERM_TEST_TOKEN".into()),
                 api_key: Some("test-key".into()),
             }),
+            execution_policy: None,
+        }
+    }
+
+    fn manual_approval_policy() -> AgentExecutionPolicy {
+        AgentExecutionPolicy {
+            approval_policy: AgentApprovalPolicy::Manual,
+            allow_local_cli: true,
+            allow_remote_api: true,
         }
     }
 
@@ -2008,6 +2177,113 @@ mod tests {
     }
 
     #[test]
+    fn submit_input_to_api_session_waits_for_approval_when_required() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = AgentService::new();
+        let mut request = api_request(tempdir.path(), "", "https://example.invalid/v1".into());
+        request.execution_policy = Some(manual_approval_policy());
+        let session = service.create_session(request).expect("create session");
+
+        let envelope = service
+            .submit_input(
+                &session.session.id,
+                AgentSessionInputRequest {
+                    text: "run approval first".into(),
+                },
+            )
+            .expect("submit input");
+
+        assert_eq!(
+            envelope.session.status,
+            AgentSessionStatus::AwaitingApproval
+        );
+        assert_eq!(
+            envelope
+                .session
+                .pending_approval
+                .as_ref()
+                .map(|pending| pending.input.as_str()),
+            Some("run approval first")
+        );
+        assert!(envelope
+            .events
+            .iter()
+            .any(|event| event.kind == AgentEventKind::ApprovalRequired));
+    }
+
+    #[test]
+    fn approving_pending_api_input_runs_the_request() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = AgentService::new();
+        let base_url = spawn_mock_http_server(
+            "/v1/chat/completions",
+            r#"{"choices":[{"message":{"content":"approved execution finished"}}]}"#,
+        );
+        let mut request = api_request(tempdir.path(), "", base_url);
+        request.execution_policy = Some(manual_approval_policy());
+        let session = service.create_session(request).expect("create session");
+
+        service
+            .submit_input(
+                &session.session.id,
+                AgentSessionInputRequest {
+                    text: "wait for approval".into(),
+                },
+            )
+            .expect("submit input");
+
+        service
+            .resolve_approval(
+                &session.session.id,
+                AgentSessionApprovalRequest { approved: true },
+            )
+            .expect("approve input");
+
+        let envelope = wait_for_status(
+            &service,
+            &session.session.id,
+            AgentSessionStatus::WaitingInput,
+        );
+        assert!(envelope.session.pending_approval.is_none());
+        assert!(envelope.events.iter().any(|event| {
+            event.kind == AgentEventKind::Message
+                && event.text.as_deref() == Some("approved execution finished")
+        }));
+    }
+
+    #[test]
+    fn rejecting_pending_api_input_returns_to_waiting_input() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = AgentService::new();
+        let mut request = api_request(tempdir.path(), "", "https://example.invalid/v1".into());
+        request.execution_policy = Some(manual_approval_policy());
+        let session = service.create_session(request).expect("create session");
+
+        service
+            .submit_input(
+                &session.session.id,
+                AgentSessionInputRequest {
+                    text: "reject this".into(),
+                },
+            )
+            .expect("submit input");
+
+        let envelope = service
+            .resolve_approval(
+                &session.session.id,
+                AgentSessionApprovalRequest { approved: false },
+            )
+            .expect("reject input");
+
+        assert_eq!(envelope.session.status, AgentSessionStatus::WaitingInput);
+        assert!(envelope.session.pending_approval.is_none());
+        assert!(envelope
+            .events
+            .iter()
+            .any(|event| event.text.as_deref() == Some("Execution rejected.")));
+    }
+
+    #[test]
     fn test_provider_reports_api_connectivity() {
         let service = AgentService::new();
         let base_url = spawn_mock_http_server("/v1/models", r#"{"data":[{"id":"gpt-test"}]}"#);
@@ -2070,9 +2346,28 @@ mod tests {
                 cwd: None,
                 model: None,
                 provider_config: None,
+                execution_policy: None,
             })
             .expect_err("unknown provider should fail");
 
         assert!(error.contains("Unknown provider"));
+    }
+
+    #[test]
+    fn create_session_rejects_provider_blocked_by_execution_policy() {
+        let tempdir = tempdir().expect("tempdir");
+        let service = AgentService::new();
+        let mut request = api_request(tempdir.path(), "", "https://example.invalid/v1".into());
+        request.execution_policy = Some(AgentExecutionPolicy {
+            approval_policy: AgentApprovalPolicy::Auto,
+            allow_local_cli: true,
+            allow_remote_api: false,
+        });
+
+        let error = service
+            .create_session(request)
+            .expect_err("provider should be blocked");
+
+        assert!(error.contains("blocks remote API"));
     }
 }
