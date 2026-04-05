@@ -123,146 +123,140 @@ impl LocaldBridge {
     }
 
     pub fn request_health(&self) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/health", self.base_url);
-        thread::spawn(move || {
-            let result = http_get::<HealthEnvelope>(&url).map(|_| ());
-            let _ = sender.send(LocaldResponse::Health(result));
+        self.spawn_get("/health", |r: Result<HealthEnvelope, _>| {
+            LocaldResponse::Health(r.map(|_| ()))
         });
     }
 
     pub fn request_dashboard(&self) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/dashboard", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Dashboard(http_get(&url)));
-        });
+        self.spawn_get("/api/dashboard", LocaldResponse::Dashboard);
     }
 
     pub fn dispatch_dashboard_action(&self, action: &str) {
-        let sender = self.response_tx.clone();
         let action_name = action.to_string();
-        let url = format!("{}/api/dashboard/actions/{action}", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::DashboardAction(
-                action_name,
-                http_post_json::<_, DashboardEnvelope>(&url, &EmptyBody {})
-                    .map(|envelope| envelope.state),
-            ));
-        });
+        self.spawn_post(
+            &format!("/api/dashboard/actions/{action}"),
+            &EmptyBody {},
+            move |r: Result<DashboardEnvelope, _>| {
+                LocaldResponse::DashboardAction(action_name, r.map(|e| e.state))
+            },
+        );
     }
 
     pub fn switch_dashboard_workspace(&self, root: &str) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/dashboard/workspace", self.base_url);
         let request = DashboardWorkspaceRequest { root: root.into() };
         let requested_root = request.root.clone();
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::DashboardWorkspace(
-                requested_root,
-                http_post_json::<_, DashboardEnvelope>(&url, &request)
-                    .map(|envelope| envelope.state),
-            ));
-        });
+        self.spawn_post(
+            "/api/dashboard/workspace",
+            &request,
+            move |r: Result<DashboardEnvelope, _>| {
+                LocaldResponse::DashboardWorkspace(requested_root, r.map(|e| e.state))
+            },
+        );
     }
 
     pub fn request_providers(&self) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/providers", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Providers(http_get(&url)));
-        });
+        self.spawn_get("/api/agent/providers", LocaldResponse::Providers);
     }
 
     pub fn test_provider(&self, request: AgentProviderTestRequest) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/providers/test", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::ProviderTest(http_post_json(&url, &request)));
-        });
+        self.spawn_post(
+            "/api/agent/providers/test",
+            &request,
+            LocaldResponse::ProviderTest,
+        );
     }
 
     pub fn request_sessions(&self) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/sessions", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Sessions(http_get(&url)));
-        });
+        self.spawn_get("/api/agent/sessions", LocaldResponse::Sessions);
     }
 
     pub fn request_session(&self, session_id: &str) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/sessions/{session_id}", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Session(http_get(&url)));
-        });
+        self.spawn_get(
+            &format!("/api/agent/sessions/{session_id}"),
+            LocaldResponse::Session,
+        );
     }
 
     pub fn create_session(&self, request: CreateAgentSessionRequest) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/sessions", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Session(http_post_json(&url, &request)));
-        });
+        self.spawn_post("/api/agent/sessions", &request, LocaldResponse::Session);
     }
 
     pub fn send_input(&self, session_id: &str, request: AgentSessionInputRequest) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/sessions/{session_id}/input", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Session(http_post_json(&url, &request)));
-        });
+        self.spawn_post(
+            &format!("/api/agent/sessions/{session_id}/input"),
+            &request,
+            LocaldResponse::Session,
+        );
     }
 
     pub fn cancel_session(&self, session_id: &str) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/sessions/{session_id}/cancel", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Session(http_post_json(&url, &EmptyBody {})));
-        });
+        self.spawn_post(
+            &format!("/api/agent/sessions/{session_id}/cancel"),
+            &EmptyBody {},
+            LocaldResponse::Session,
+        );
     }
 
     pub fn resolve_session_approval(&self, session_id: &str, approved: bool) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/agent/sessions/{session_id}/approve", self.base_url);
         let request = AgentSessionApprovalRequest { approved };
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Session(http_post_json(&url, &request)));
-        });
+        self.spawn_post(
+            &format!("/api/agent/sessions/{session_id}/approve"),
+            &request,
+            LocaldResponse::Session,
+        );
     }
 
     pub fn request_events(&self, session_id: &str, since: u64) {
-        let sender = self.response_tx.clone();
-        let url = format!(
-            "{}/api/agent/sessions/{session_id}/events?since={since}",
-            self.base_url
+        self.spawn_get(
+            &format!("/api/agent/sessions/{session_id}/events?since={since}"),
+            LocaldResponse::Events,
         );
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::Events(http_get(&url)));
-        });
     }
 
     pub fn request_lsp_servers(&self) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/lsp/servers", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::LspServers(http_get(&url)));
-        });
+        self.spawn_get("/api/lsp/servers", LocaldResponse::LspServers);
     }
 
     pub fn request_lsp_analysis(&self, request: LspDocumentAnalysisRequest) {
-        let sender = self.response_tx.clone();
-        let url = format!("{}/api/lsp/documents/analyze", self.base_url);
-        thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::LspAnalysis(http_post_json(&url, &request)));
-        });
+        self.spawn_post(
+            "/api/lsp/documents/analyze",
+            &request,
+            LocaldResponse::LspAnalysis,
+        );
     }
 
     pub fn request_lsp_insight(&self, request: LspDocumentPositionRequest) {
+        self.spawn_post(
+            "/api/lsp/documents/inspect",
+            &request,
+            LocaldResponse::LspInsight,
+        );
+    }
+
+    fn spawn_get<T, F>(&self, path: &str, wrap: F)
+    where
+        T: DeserializeOwned + Send + 'static,
+        F: FnOnce(Result<T, String>) -> LocaldResponse + Send + 'static,
+    {
         let sender = self.response_tx.clone();
-        let url = format!("{}/api/lsp/documents/inspect", self.base_url);
+        let url = format!("{}{path}", self.base_url);
         thread::spawn(move || {
-            let _ = sender.send(LocaldResponse::LspInsight(http_post_json(&url, &request)));
+            let _ = sender.send(wrap(http_get(&url)));
+        });
+    }
+
+    fn spawn_post<B, T, F>(&self, path: &str, body: &B, wrap: F)
+    where
+        B: Serialize,
+        T: DeserializeOwned + Send + 'static,
+        F: FnOnce(Result<T, String>) -> LocaldResponse + Send + 'static,
+    {
+        let sender = self.response_tx.clone();
+        let url = format!("{}{path}", self.base_url);
+        let json = serde_json::to_vec(body).expect("failed to serialize request body");
+        thread::spawn(move || {
+            let _ = sender.send(wrap(http_post_bytes(&url, &json)));
         });
     }
 }
@@ -380,10 +374,11 @@ fn http_get<T: DeserializeOwned>(url: &str) -> Result<T, String> {
         .map_err(|error| format!("Failed to decode response from {url}: {error}"))
 }
 
-fn http_post_json<B: Serialize, T: DeserializeOwned>(url: &str, body: &B) -> Result<T, String> {
+fn http_post_bytes<T: DeserializeOwned>(url: &str, json_bytes: &[u8]) -> Result<T, String> {
     let response = ureq::post(url)
         .timeout(HTTP_TIMEOUT)
-        .send_json(body)
+        .set("Content-Type", "application/json")
+        .send_bytes(json_bytes)
         .map_err(format_http_error)?;
     response
         .into_json()

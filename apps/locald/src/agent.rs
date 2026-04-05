@@ -104,6 +104,8 @@ struct CliProvider;
 #[derive(Debug, Clone, Copy, Default)]
 struct ApiProvider;
 
+const LOCK_POISONED: &str = "Agent session lock is poisoned.";
+
 impl AgentService {
     pub fn new() -> Self {
         Self::default()
@@ -118,17 +120,17 @@ impl AgentService {
         }
     }
 
-    pub fn list_sessions(&self) -> AgentSessionsEnvelope {
+    pub fn list_sessions(&self) -> Result<AgentSessionsEnvelope, String> {
         let sessions = self
             .inner
             .sessions
             .read()
-            .expect("agent sessions lock poisoned")
+            .map_err(|_| LOCK_POISONED.to_string())?
             .values()
             .map(|record| record.session.clone())
             .collect::<Vec<_>>();
 
-        AgentSessionsEnvelope { sessions }
+        Ok(AgentSessionsEnvelope { sessions })
     }
 
     pub fn create_session(
@@ -137,12 +139,20 @@ impl AgentService {
     ) -> Result<AgentSessionEnvelope, String> {
         let provider = self.resolve_provider(&request.provider_id)?;
         let cwd = resolve_cwd(request.cwd.as_deref())?;
-        let execution_policy = request.execution_policy.clone().unwrap_or_default();
+        let execution_policy = request.execution_policy.unwrap_or_default();
         ensure_provider_allowed(&provider, &execution_policy)?;
         let title = request
             .title
-            .clone()
             .unwrap_or_else(|| summarize_prompt(&request.prompt));
+        let model = request.model.or_else(|| provider.default_model.clone());
+        let provider_config = request.provider_config.unwrap_or(
+            AgentSessionProviderConfig {
+                command: None,
+                base_url: None,
+                auth_env: None,
+                api_key: None,
+            },
+        );
         let session_id = format!(
             "session-{}",
             self.inner.next_session_id.fetch_add(1, Ordering::Relaxed) + 1
@@ -155,27 +165,17 @@ impl AgentService {
                 provider_id: provider.id.clone(),
                 provider_kind: provider.kind,
                 cwd: cwd.display().to_string(),
-                model: request
-                    .model
-                    .clone()
-                    .or_else(|| provider.default_model.clone()),
+                model,
                 status: AgentSessionStatus::Queued,
                 created_at: created_at.clone(),
                 updated_at: created_at,
-                prompt: request.prompt.clone(),
+                prompt: request.prompt,
                 execution_policy,
                 pending_approval: None,
                 last_error: None,
             },
             provider,
-            provider_config: request.provider_config.clone().unwrap_or(
-                AgentSessionProviderConfig {
-                    command: None,
-                    base_url: None,
-                    auth_env: None,
-                    api_key: None,
-                },
-            ),
+            provider_config,
             events: Vec::new(),
             cli_state: None,
             pending_input: None,
@@ -207,7 +207,7 @@ impl AgentService {
         self.inner
             .sessions
             .write()
-            .expect("agent sessions lock poisoned")
+            .map_err(|_| LOCK_POISONED.to_string())?
             .insert(session_id, record);
 
         Ok(response)
@@ -254,7 +254,7 @@ impl AgentService {
             .inner
             .sessions
             .read()
-            .expect("agent sessions lock poisoned");
+            .map_err(|_| LOCK_POISONED.to_string())?;
         let record = sessions
             .get(session_id)
             .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
@@ -283,7 +283,7 @@ impl AgentService {
                 .inner
                 .sessions
                 .write()
-                .expect("agent sessions lock poisoned");
+                .map_err(|_| LOCK_POISONED.to_string())?;
             let record = sessions
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
@@ -350,7 +350,7 @@ impl AgentService {
                 .inner
                 .sessions
                 .write()
-                .expect("agent sessions lock poisoned");
+                .map_err(|_| LOCK_POISONED.to_string())?;
             let record = sessions
                 .get_mut(session_id)
                 .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
@@ -407,16 +407,16 @@ impl AgentService {
                 .inner
                 .processes
                 .read()
-                .expect("agent process lock poisoned");
+                .map_err(|_| LOCK_POISONED.to_string())?;
             processes
                 .get(session_id)
                 .map(|process| Arc::clone(&process.child))
         };
 
-        if let Some(child) = child {
-            if let Some(child) = child
+        if let Some(child_arc) = child {
+            if let Some(child) = child_arc
                 .lock()
-                .expect("agent process child lock poisoned")
+                .map_err(|_| LOCK_POISONED.to_string())?
                 .as_mut()
             {
                 let _ = child.kill();
@@ -473,7 +473,7 @@ impl AgentService {
                 .inner
                 .processes
                 .write()
-                .expect("agent process lock poisoned");
+                .map_err(|_| LOCK_POISONED.to_string())?;
             if processes.contains_key(&run.session_id) {
                 return Err(format!(
                     "Agent session {} already has a running CLI process.",
@@ -606,8 +606,9 @@ fn queue_pending_approval(next_event_id: &AtomicU64, record: &mut SessionRecord,
     };
 
     record.pending_input = Some(input.clone());
+    let event_summary = summary.clone();
     record.session.pending_approval = Some(AgentPendingApproval {
-        summary: summary.clone(),
+        summary,
         reason: reason.clone(),
         requested_at: now_timestamp(),
         input,
@@ -618,7 +619,7 @@ fn queue_pending_approval(next_event_id: &AtomicU64, record: &mut SessionRecord,
         AgentEventKind::ApprovalRequired,
         None,
         Some("Run approval is required before execution can start.".into()),
-        Some(summary),
+        Some(event_summary),
     );
     append_status_event(
         next_event_id,
@@ -630,7 +631,10 @@ fn queue_pending_approval(next_event_id: &AtomicU64, record: &mut SessionRecord,
 
 impl AgentServiceInner {
     fn current_envelope(&self, session_id: &str) -> Result<AgentSessionEnvelope, String> {
-        let sessions = self.sessions.read().expect("agent sessions lock poisoned");
+        let sessions = self
+            .sessions
+            .read()
+            .map_err(|_| LOCK_POISONED.to_string())?;
         let record = sessions
             .get(session_id)
             .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
@@ -685,7 +689,10 @@ impl AgentServiceInner {
         session_id: &str,
         update: impl FnOnce(&mut SessionRecord) -> T,
     ) -> Result<T, String> {
-        let mut sessions = self.sessions.write().expect("agent sessions lock poisoned");
+        let mut sessions = self
+            .sessions
+            .write()
+            .map_err(|_| LOCK_POISONED.to_string())?;
         let record = sessions
             .get_mut(session_id)
             .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
@@ -826,7 +833,10 @@ impl CliProvider {
         session_id: &str,
         input: String,
     ) -> Result<CliRunRequest, String> {
-        let sessions = inner.sessions.read().expect("agent sessions lock poisoned");
+        let sessions = inner
+            .sessions
+            .read()
+            .map_err(|_| LOCK_POISONED.to_string())?;
         let record = sessions
             .get(session_id)
             .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
@@ -1002,7 +1012,10 @@ impl ApiProvider {
         inner: &Arc<AgentServiceInner>,
         session_id: &str,
     ) -> Result<ApiRunRequest, String> {
-        let sessions = inner.sessions.read().expect("agent sessions lock poisoned");
+        let sessions = inner
+            .sessions
+            .read()
+            .map_err(|_| LOCK_POISONED.to_string())?;
         let record = sessions
             .get(session_id)
             .ok_or_else(|| format!("Unknown agent session: {session_id}"))?;
@@ -1016,28 +1029,26 @@ impl ApiProvider {
             .or_else(|| record.provider.default_model.clone())
             .unwrap_or_else(|| "gpt-5.1".into());
         let request_url = format!("{}/chat/completions", normalize_api_base_url(&base_url));
-        let request_summary_url = request_url.clone();
         let messages = collect_api_messages(record);
+        let message_count = record
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(event.kind, AgentEventKind::Input | AgentEventKind::Message)
+            })
+            .count();
+        let summary = format!(
+            "POST {} with model `{}` and {} previous messages.",
+            request_url, model, message_count,
+        );
 
         Ok(ApiRunRequest {
             session_id: record.session.id.clone(),
             request_url,
-            model: model.clone(),
+            model,
             api_key,
             messages,
-            summary: format!(
-                "POST {} with model `{}` and {} previous messages.",
-                request_summary_url,
-                model,
-                record
-                    .events
-                    .iter()
-                    .filter(|event| matches!(
-                        event.kind,
-                        AgentEventKind::Input | AgentEventKind::Message
-                    ))
-                    .count()
-            ),
+            summary,
         })
     }
 }
@@ -1493,17 +1504,14 @@ fn wait_for_cli_process(
     child: Arc<Mutex<Option<Child>>>,
     command_summary: String,
 ) {
-    let exit_status = child
-        .lock()
-        .expect("agent process child lock poisoned")
-        .take()
-        .map(|mut child| child.wait());
+    let exit_status = match child.lock() {
+        Ok(mut guard) => guard.take().map(|mut child| child.wait()),
+        Err(_) => None,
+    };
 
-    inner
-        .processes
-        .write()
-        .expect("agent process lock poisoned")
-        .remove(&session_id);
+    if let Ok(mut processes) = inner.processes.write() {
+        processes.remove(&session_id);
+    }
 
     let result = exit_status.unwrap_or_else(|| {
         Err(std::io::Error::new(
@@ -1514,12 +1522,7 @@ fn wait_for_cli_process(
 
     match result {
         Ok(status) if status.success() => {
-            let current_status = inner
-                .sessions
-                .read()
-                .expect("agent sessions lock poisoned")
-                .get(&session_id)
-                .map(|record| record.session.status);
+            let current_status = inner.session_status(&session_id);
 
             if matches!(current_status, Some(AgentSessionStatus::Cancelled)) {
                 inner.append_event_to_session(
@@ -1538,12 +1541,7 @@ fn wait_for_cli_process(
             }
         }
         Ok(status) => {
-            let current_status = inner
-                .sessions
-                .read()
-                .expect("agent sessions lock poisoned")
-                .get(&session_id)
-                .map(|record| record.session.status);
+            let current_status = inner.session_status(&session_id);
 
             if matches!(current_status, Some(AgentSessionStatus::Cancelled)) {
                 inner.append_event_to_session(
