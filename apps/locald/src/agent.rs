@@ -139,12 +139,20 @@ impl AgentService {
     ) -> Result<AgentSessionEnvelope, String> {
         let provider = self.resolve_provider(&request.provider_id)?;
         let cwd = resolve_cwd(request.cwd.as_deref())?;
-        let execution_policy = request.execution_policy.clone().unwrap_or_default();
+        let execution_policy = request.execution_policy.unwrap_or_default();
         ensure_provider_allowed(&provider, &execution_policy)?;
         let title = request
             .title
-            .clone()
             .unwrap_or_else(|| summarize_prompt(&request.prompt));
+        let model = request.model.or_else(|| provider.default_model.clone());
+        let provider_config = request.provider_config.unwrap_or(
+            AgentSessionProviderConfig {
+                command: None,
+                base_url: None,
+                auth_env: None,
+                api_key: None,
+            },
+        );
         let session_id = format!(
             "session-{}",
             self.inner.next_session_id.fetch_add(1, Ordering::Relaxed) + 1
@@ -157,27 +165,17 @@ impl AgentService {
                 provider_id: provider.id.clone(),
                 provider_kind: provider.kind,
                 cwd: cwd.display().to_string(),
-                model: request
-                    .model
-                    .clone()
-                    .or_else(|| provider.default_model.clone()),
+                model,
                 status: AgentSessionStatus::Queued,
                 created_at: created_at.clone(),
                 updated_at: created_at,
-                prompt: request.prompt.clone(),
+                prompt: request.prompt,
                 execution_policy,
                 pending_approval: None,
                 last_error: None,
             },
             provider,
-            provider_config: request.provider_config.clone().unwrap_or(
-                AgentSessionProviderConfig {
-                    command: None,
-                    base_url: None,
-                    auth_env: None,
-                    api_key: None,
-                },
-            ),
+            provider_config,
             events: Vec::new(),
             cli_state: None,
             pending_input: None,
@@ -608,8 +606,9 @@ fn queue_pending_approval(next_event_id: &AtomicU64, record: &mut SessionRecord,
     };
 
     record.pending_input = Some(input.clone());
+    let event_summary = summary.clone();
     record.session.pending_approval = Some(AgentPendingApproval {
-        summary: summary.clone(),
+        summary,
         reason: reason.clone(),
         requested_at: now_timestamp(),
         input,
@@ -620,7 +619,7 @@ fn queue_pending_approval(next_event_id: &AtomicU64, record: &mut SessionRecord,
         AgentEventKind::ApprovalRequired,
         None,
         Some("Run approval is required before execution can start.".into()),
-        Some(summary),
+        Some(event_summary),
     );
     append_status_event(
         next_event_id,
@@ -1030,28 +1029,26 @@ impl ApiProvider {
             .or_else(|| record.provider.default_model.clone())
             .unwrap_or_else(|| "gpt-5.1".into());
         let request_url = format!("{}/chat/completions", normalize_api_base_url(&base_url));
-        let request_summary_url = request_url.clone();
         let messages = collect_api_messages(record);
+        let message_count = record
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(event.kind, AgentEventKind::Input | AgentEventKind::Message)
+            })
+            .count();
+        let summary = format!(
+            "POST {} with model `{}` and {} previous messages.",
+            request_url, model, message_count,
+        );
 
         Ok(ApiRunRequest {
             session_id: record.session.id.clone(),
             request_url,
-            model: model.clone(),
+            model,
             api_key,
             messages,
-            summary: format!(
-                "POST {} with model `{}` and {} previous messages.",
-                request_summary_url,
-                model,
-                record
-                    .events
-                    .iter()
-                    .filter(|event| matches!(
-                        event.kind,
-                        AgentEventKind::Input | AgentEventKind::Message
-                    ))
-                    .count()
-            ),
+            summary,
         })
     }
 }
