@@ -161,15 +161,18 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
-async fn get_dashboard(State(state): State<AppState>) -> Json<DashboardState> {
-    let dashboard = state
+async fn get_dashboard(
+    State(state): State<AppState>,
+) -> Result<Json<DashboardState>, (StatusCode, Json<ErrorResponse>)> {
+    let runtime = state
         .runtime
         .as_ref()
-        .expect("dashboard runtime is only available on the full locald app")
+        .ok_or_else(|| internal_error("Dashboard runtime is not available.".into()))?;
+    let dashboard = runtime
         .read()
-        .expect("dashboard state lock poisoned")
+        .map_err(|_| internal_error("Dashboard state lock poisoned.".into()))?
         .snapshot();
-    Json(dashboard)
+    Ok(Json(dashboard))
 }
 
 async fn dispatch_action(
@@ -185,12 +188,13 @@ async fn dispatch_action(
         )
     })?;
 
-    let next = state
+    let runtime = state
         .runtime
         .as_ref()
-        .expect("dashboard runtime is only available on the full locald app")
+        .ok_or_else(|| internal_error("Dashboard runtime is not available.".into()))?;
+    let next = runtime
         .write()
-        .expect("dashboard state lock poisoned")
+        .map_err(|_| internal_error("Dashboard state lock poisoned.".into()))?
         .dispatch(action);
 
     Ok(Json(DashboardEnvelope { state: next }))
@@ -200,12 +204,13 @@ async fn set_dashboard_workspace(
     State(state): State<AppState>,
     Json(request): Json<DashboardWorkspaceRequest>,
 ) -> Result<Json<DashboardEnvelope>, (StatusCode, Json<ErrorResponse>)> {
-    let next = state
+    let runtime = state
         .runtime
         .as_ref()
-        .expect("dashboard runtime is only available on the full locald app")
+        .ok_or_else(|| internal_error("Dashboard runtime is not available.".into()))?;
+    let next = runtime
         .write()
-        .expect("dashboard state lock poisoned")
+        .map_err(|_| internal_error("Dashboard state lock poisoned.".into()))?
         .set_workspace_root(request.root)
         .map_err(invalid_request)?;
 
@@ -228,8 +233,14 @@ async fn test_agent_provider(
     Ok(Json(result))
 }
 
-async fn list_agent_sessions(State(state): State<AppState>) -> Json<AgentSessionsEnvelope> {
-    Json(state.agent_service.list_sessions())
+async fn list_agent_sessions(
+    State(state): State<AppState>,
+) -> Result<Json<AgentSessionsEnvelope>, (StatusCode, Json<ErrorResponse>)> {
+    let envelope = state
+        .agent_service
+        .list_sessions()
+        .map_err(internal_error)?;
+    Ok(Json(envelope))
 }
 
 async fn create_agent_session(
